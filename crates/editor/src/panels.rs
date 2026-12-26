@@ -5677,7 +5677,8 @@ mod mesh_delete_tests {
         ed.pmenu.visibility.as_mut().unwrap().options =
             Options { show_at_max: false, collapse_from: Some(0.8), fade_additive: true };
         let ctx = egui::Context::default();
-        let frame = ctx.run_ui(Default::default(), |ui| ed.param_menu_windows(ui));
+        let mut frame = ctx.run_ui(Default::default(), |ui| ed.param_menu_windows(ui));
+        frame.textures_delta.clear();
         assert!(!frame.shapes.is_empty());
         let dialog = ed.pmenu.visibility.take().unwrap();
         ed.mesh_locked.insert(0);

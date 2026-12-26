@@ -255,7 +255,8 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let frame = ctx.run_ui(input, |ui| ed.mesh_ids_window(ui.ctx()));
+            let mut frame = ctx.run_ui(input, |ui| ed.mesh_ids_window(ui.ctx()));
+            frame.textures_delta.clear();
             for item in &frame.shapes {
                 if let egui::Shape::Text(t) = &item.shape
                     && t.galley.text() == tr("Verify and apply")
