@@ -386,16 +386,16 @@ impl EditorUi {
     /// Export to a folder, asking first when it already holds a model.
     pub(crate) fn export_moc3_to(&mut self, dlg: &crate::panels::ExportDlg, dir: &std::path::Path) {
         if dlg.reference_model.is_some() {
-            // Never run clear_previous when preserving a published bundle.
+            // Never replace an existing bundle during a reference export.
             // prepare_with_reference verifies an empty, separate destination.
-            self.export_moc3_now(dlg, dir);
+            self.export_moc3_now(dlg, dir, None);
             return;
         }
         self.prefs.export_folder = Some(dir.to_path_buf());
         self.prefs.save();
         let found = crate::export::existing_models(dir);
         if found.is_empty() {
-            self.export_moc3_now(dlg, dir);
+            self.export_moc3_now(dlg, dir, None);
         } else {
             let names = found
                 .iter()
@@ -435,14 +435,8 @@ impl EditorUi {
                     }
                 });
             });
-        if go && let Some((dlg, dir, _)) = self.export_overwrite.take() {
-            match crate::export::clear_previous(&dir) {
-                Ok(n) => {
-                    log::info!("removed {n} file(s) of the previous export in {}", dir.display());
-                    self.export_moc3_now(&dlg, &dir);
-                }
-                Err(e) => log::error!("could not clear the previous export: {e}"),
-            }
+        if go && let Some((dlg, dir, names)) = self.export_overwrite.take() {
+            self.export_moc3_now(&dlg, &dir, Some(names));
         } else if cancel || !open {
             self.export_overwrite = None;
             log::info!("export cancelled: the folder already had a model");
@@ -479,7 +473,12 @@ impl EditorUi {
         }
     }
 
-    fn export_moc3_now(&mut self, dlg: &crate::panels::ExportDlg, dir: &std::path::Path) {
+    fn export_moc3_now(
+        &mut self,
+        dlg: &crate::panels::ExportDlg,
+        dir: &std::path::Path,
+        replace: Option<Vec<String>>,
+    ) {
         let version = ayatsuri_import::ExportVersion::ALL
             .get(dlg.version)
             .copied()
@@ -516,8 +515,12 @@ impl EditorUi {
             }
         };
         let (tx, rx) = std::sync::mpsc::channel();
+        let output = dir.to_path_buf();
         std::thread::spawn(move || {
-            let _ = tx.send(job.run());
+            let _ = tx.send(match replace {
+                Some(names) => job.run_replacing(&output, &names),
+                None => job.run(),
+            });
         });
         self.exporting = Some(Exporting {
             dir: dir.to_path_buf(),

@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::session::Session;
 pub(crate) mod cmo3;
+mod overwrite;
 mod reference;
 
 pub struct Options {
@@ -96,13 +97,23 @@ fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
 /// and motion sounds, which a fresh export does not write. Returns how many
 /// files went.
 pub fn clear_previous(dir: &Path) -> Result<usize, String> {
-    let mut removed = 0;
-    let mut folders: Vec<PathBuf> = Vec::new();
+    let files = previous_files(dir)?;
+    for file in &files {
+        std::fs::remove_file(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    tidy_previous(dir, &files);
+    Ok(files.len())
+}
+
+fn previous_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
     for model in existing_models(dir) {
+        overwrite::check_path(dir, &model)?;
         let text =
             std::fs::read_to_string(&model).map_err(|e| format!("{}: {e}", model.display()))?;
-        let json: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", model.display()))?;
+        let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{}: {e}", model.display()))?;
+        files.push(model);
         let none = serde_json::Value::Null;
         let refs = json.get("FileReferences").unwrap_or(&none);
         let mut listed: Vec<String> = Vec::new();
@@ -132,33 +143,29 @@ pub fn clear_previous(dir: &Path) -> Result<usize, String> {
         }
         for rel in listed {
             let Some(path) = inside(dir, &rel) else { continue };
-            if !path.is_file() {
-                continue;
-            }
-            if let Err(e) = std::fs::remove_file(&path) {
-                log::warn!("could not remove {} of the previous export: {e}", path.display());
-            } else {
-                removed += 1;
-                if let Some(parent) = path.parent()
-                    && parent != dir
-                    && !folders.iter().any(|f| f == parent)
-                {
-                    folders.push(parent.to_path_buf());
-                }
+            overwrite::check_path(dir, &path)?;
+            if path.is_file() {
+                files.push(path);
             }
         }
-        std::fs::remove_file(&model).map_err(|e| format!("{}: {e}", model.display()))?;
-        removed += 1;
     }
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|p| seen.insert(p.clone()));
+    Ok(files)
+}
+
+fn tidy_previous(dir: &Path, files: &[PathBuf]) {
+    let mut folders: Vec<_> =
+        files.iter().filter_map(|f| f.parent()).filter(|p| *p != dir).collect();
     // folders the old export made, deepest first, once they are empty
-    folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+    folders.sort_by_key(|f| (std::cmp::Reverse(f.components().count()), *f));
+    folders.dedup();
     for f in folders {
         // a folder that still holds the user's own files stays
-        if let Err(e) = std::fs::remove_dir(&f) {
+        if let Err(e) = std::fs::remove_dir(f) {
             log::debug!("kept {}: {e}", f.display());
         }
     }
-    Ok(removed)
 }
 
 /// The files an export writes, worked out from the session (`prepare`) and
@@ -642,6 +649,46 @@ mod tests {
 #[cfg(test)]
 mod overwrite_tests {
     use super::*;
+
+    #[test]
+    fn replace_keeps_the_old_bundle_on_encode_error_or_partial_install() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ay-replace-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let names = ["old.model3.json".to_owned()];
+        let original = br#"{"FileReferences":{"Moc":"old.moc3"}}"#;
+        fs::write(dir.join(&names[0]), original).unwrap();
+        fs::write(dir.join("old.moc3"), b"old").unwrap();
+        fs::write(dir.join("keep.vtube.json"), b"private").unwrap();
+        let intact = || {
+            assert_eq!(fs::read(dir.join(&names[0])).unwrap(), original);
+            assert_eq!(fs::read(dir.join("old.moc3")).unwrap(), b"old");
+            assert_eq!(fs::read(dir.join("keep.vtube.json")).unwrap(), b"private");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        };
+        let job = || Job {
+            files: vec![(dir.join("old.moc3"), Out::Bytes(b"new".to_vec()))],
+            exclusive: false,
+        };
+        let mut failed = job();
+        failed.files.push((dir.join("bad.png"), Out::Page(vec![0], None)));
+        assert!(failed.run_replacing(&dir, &names).is_err());
+        intact();
+        let mut collision = job();
+        collision.add(dir.join("keep.vtube.json"), b"wrong");
+        assert!(collision.run_replacing(&dir, &names).is_err());
+        intact();
+        assert!(job().run_replacing(&dir, &["other.model3.json".into()]).is_err());
+        intact();
+        let mut ready = job();
+        ready.add(dir.join("new.model3.json"), original);
+        assert_eq!(ready.run_replacing(&dir, &names).unwrap().len(), 2);
+        assert!(!dir.join(&names[0]).exists());
+        assert_eq!(fs::read(dir.join("old.moc3")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("keep.vtube.json")).unwrap(), b"private");
+        assert_eq!(fs::read(dir.join("new.model3.json")).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn clearing_removes_only_what_the_old_model_listed() {
