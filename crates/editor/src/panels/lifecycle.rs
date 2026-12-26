@@ -503,7 +503,10 @@ impl EditorUi {
     ) {
         if self.dialog_pick.is_some() || self.picking.is_some() {
             log::info!("a file dialog is already open");
-            if let PickFor::ExportMoc3(dlg) | PickFor::ExportCmo3(dlg) = why {
+            if let PickFor::ExportMoc3(dlg)
+            | PickFor::ExportCmo3(dlg)
+            | PickFor::ExportReference(dlg) = why
+            {
                 self.export_dlg = Some(*dlg);
             }
             return;
@@ -541,6 +544,14 @@ impl EditorUi {
                 self.prefs.save();
             }
             (PickFor::ExportMoc3(dlg), Some(dir)) => self.export_moc3_to(&dlg, &dir),
+            (PickFor::ExportReference(mut dlg), picked) => {
+                if let Some(path) = picked {
+                    dlg.reference_model = Some(path);
+                    dlg.reference_error = None;
+                    dlg.texture_size = None;
+                }
+                self.export_dlg = Some(*dlg);
+            }
             // a cancelled folder pick leaves the export dialog as it was
             (PickFor::ExportMoc3(dlg), None) => self.export_dlg = Some(*dlg),
             (PickFor::ExportCmo3(dlg), Some(path)) => self.export_cmo3_to(&dlg, &path),

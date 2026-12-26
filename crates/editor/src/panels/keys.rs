@@ -1094,6 +1094,8 @@ impl EditorUi {
         let Some(s) = &self.session else { return };
         let mut dlg = self.export_dlg.take().unwrap_or_else(|| ExportDlg {
             name: s.name.clone(),
+            reference_model: None,
+            reference_error: None,
             version: ayatsuri_import::ExportVersion::default_index(),
             physics: true,
             motions: true,

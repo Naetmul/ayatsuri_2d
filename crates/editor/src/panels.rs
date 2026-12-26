@@ -1657,6 +1657,7 @@ pub(crate) enum PickFor {
     ExportImage(u32, bool, bool),
     RenderFolder,
     ExportMoc3(Box<ExportDlg>),
+    ExportReference(Box<ExportDlg>),
     /// Save As for the Cubism Editor project.
     ExportCmo3(Box<ExportDlg>),
     WorkspaceExport,
@@ -1800,6 +1801,8 @@ struct PhysBake {
 #[derive(Clone)]
 pub(crate) struct ExportDlg {
     pub(crate) name: String,
+    pub(crate) reference_model: Option<std::path::PathBuf>,
+    pub(crate) reference_error: Option<String>,
     pub(crate) version: usize,
     pub(crate) physics: bool,
     pub(crate) motions: bool,

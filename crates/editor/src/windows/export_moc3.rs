@@ -18,12 +18,13 @@ impl EditorUi {
         let Some(dlg) = &mut self.export_dlg else { return };
         let mut open = true;
         let mut go_moc3 = false;
+        let mut pick_reference = false;
         let mut go_cmo3 = false;
         let mut go_image: Option<(u32, bool, bool)> = None;
         let canvas = self.session.as_ref().map(|s| s.puppet.model().canvas);
         crate::windows::Dialog::new(crate::i18n::tr("Export Model"))
             .open(&mut open)
-            .width(400.0)
+            .width(486.0)
             .show(ui.ctx(), |ui| {
                 // the same size on every tab, so switching doesn't jump
                 ui.set_min_size(egui::vec2(380.0, 300.0));
@@ -164,10 +165,25 @@ impl EditorUi {
                                 );
                             });
                             ui.end_row();
-                            // only the written files: the model's pages, and
-                            // what the editor shows, keep their size
+                            ui.label(egui::RichText::new("Reference").size(16.0));
+                            ui.horizontal_wrapped(|ui| {
+                                pick_reference = ui.button(
+                                    egui::RichText::new("Select .model3.json…").size(16.0),
+                                ).clicked();
+                                if dlg.reference_model.is_some()
+                                    && ui.button(egui::RichText::new("Clear").size(16.0)).clicked()
+                                {
+                                    dlg.reference_model = None;
+                                    dlg.reference_error = None;
+                                }
+                            });
+                            ui.end_row();
+                            // Only the written files are resized.
                             ui.label(crate::i18n::tr("Texture size"));
                             ui.horizontal(|ui| {
+                                if dlg.reference_model.is_some() {
+                                    ui.disable();
+                                }
                                 let mut resize = dlg.texture_size.is_some();
                                 if ui
                                     .checkbox(&mut resize, crate::i18n::tr("Resize on export"))
@@ -189,6 +205,18 @@ impl EditorUi {
                             });
                             ui.end_row();
                         });
+                        if let Some(err) = &dlg.reference_error {
+                            ui.label(egui::RichText::new(err).size(16.0)
+                                .color(crate::theme::pal().rotation_red));
+                        }
+                        if let Some(path) = &dlg.reference_model {
+                            let file = path.file_name().unwrap_or_default().to_string_lossy();
+                            ui.label(egui::RichText::new(format!("Reference · {file}")).size(16.0))
+                                .on_hover_text(path.display().to_string());
+                            ui.label(egui::RichText::new(
+                                "Keep matching textures, expressions, user data and groups. Choose an empty output folder.",
+                            ).size(16.0));
+                        }
                         if let Some(side) = dlg.texture_size
                             && side > 16384
                         {
@@ -295,7 +323,15 @@ impl EditorUi {
         if make_atlas {
             self.open_atlas();
         }
-        if go_moc3 {
+        if pick_reference {
+            let Some(dlg) = self.export_dlg.take() else { return };
+            self.pick_async(crate::panels::PickFor::ExportReference(Box::new(dlg)), move || {
+                rfd::FileDialog::new()
+                    .set_title("Reference model · .model3.json")
+                    .add_filter("Live2D model", &["json"])
+                    .pick_file()
+            });
+        } else if go_moc3 {
             let Some(dlg) = self.export_dlg.take() else { return };
             let start = self.prefs.export_folder.clone().filter(|d| d.is_dir());
             self.pick_async(crate::panels::PickFor::ExportMoc3(Box::new(dlg)), move || {
@@ -329,6 +365,12 @@ impl EditorUi {
     /// Write the Cubism bundle into the picked folder.
     /// Export to a folder, asking first when it already holds a model.
     pub(crate) fn export_moc3_to(&mut self, dlg: &crate::panels::ExportDlg, dir: &std::path::Path) {
+        if dlg.reference_model.is_some() {
+            // Never run clear_previous when preserving a published bundle.
+            // prepare_with_reference verifies an empty, separate destination.
+            self.export_moc3_now(dlg, dir);
+            return;
+        }
         self.prefs.export_folder = Some(dir.to_path_buf());
         self.prefs.save();
         let found = crate::export::existing_models(dir);
@@ -518,10 +560,19 @@ impl EditorUi {
         };
         // what reads the session happens now; the pages and the writing go
         // to a thread of their own, so the editor keeps drawing
-        let job = match crate::export::prepare(s, dir, &opt) {
+        let job = match crate::export::prepare_with_reference(
+            s,
+            dir,
+            &opt,
+            dlg.reference_model.as_deref(),
+        ) {
             Ok(job) => job,
             Err(e) => {
                 log::error!("export failed: {e}");
+                if dlg.reference_model.is_some() {
+                    self.export_dlg =
+                        Some(crate::panels::ExportDlg { reference_error: Some(e), ..dlg.clone() });
+                }
                 return;
             }
         };
