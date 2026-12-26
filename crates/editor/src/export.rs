@@ -15,8 +15,16 @@ use serde_json::json;
 
 use crate::session::Session;
 pub(crate) mod cmo3;
+mod mesh_links;
 mod overwrite;
 mod reference;
+
+/// When reopening a renamed project, its own IDs already have the new
+/// spelling. Supply the saved map to connect it to an earlier reference.
+#[derive(Clone, Default)]
+pub struct Migration {
+    pub reference_ids: Option<ayatsuri_core::mesh_ids::MeshIdMap>,
+}
 
 pub struct Options {
     pub name: String,
@@ -259,6 +267,19 @@ pub fn prepare_with_reference(
     opt: &Options,
     path: Option<&Path>,
 ) -> Result<Job, String> {
+    prepare_with_migration(s, dir, opt, path, &Migration::default())
+}
+
+pub fn prepare_with_migration(
+    s: &Session,
+    dir: &Path,
+    opt: &Options,
+    path: Option<&Path>,
+    migration: &Migration,
+) -> Result<Job, String> {
+    if path.is_none() && migration.reference_ids.is_some() {
+        return Err("Choose the reference .model3.json before migrating settings".into());
+    }
     if path.is_some() {
         if opt.texture_size.is_some() {
             return Err("Disable texture resizing before using the published atlas".into());
@@ -283,7 +304,7 @@ pub fn prepare_with_reference(
     }
     let (base_pngs, _) = crate::session::prune_pages(&mut base, s.texture_pngs.clone());
     let reference = path
-        .map(|file| reference::Reference::open(file, dir, &mut base, &base_pngs, s, opt))
+        .map(|file| reference::Reference::open(file, dir, &mut base, &base_pngs, s, opt, migration))
         .transpose()?;
     let expanded = crate::inherit_export::expand(&base, &base_pngs)?;
     if expanded.is_some() && reference.is_some() {
@@ -469,16 +490,20 @@ pub fn prepare_with_reference(
         .into_iter()
         .map(|(target, name, ids)| json!({ "Target": target, "Name": name, "Ids": ids }))
         .collect();
-    if s.model_groups.is_none()
-        && let Some(saved) = reference.as_ref().and_then(|r| r.groups.clone())
-    {
-        groups = saved;
+    if let Some(saved) = reference.as_ref().and_then(|r| r.groups.as_deref()) {
+        merge_reference_groups(&mut groups, s.model_groups.is_some(), saved)?;
     }
-    let model3 = json!({
+    let mut model3 = json!({
         "Version": 3,
         "FileReferences": refs,
         "Groups": groups,
     });
+    if let Some(hits) = reference.as_ref().and_then(|r| r.hit_areas.as_ref()) {
+        model3
+            .as_object_mut()
+            .ok_or("Invalid model manifest")?
+            .insert("HitAreas".into(), hits.clone());
+    }
     let manifest_file = dir.join(format!("{name}.model3.json"));
     if let Some(r) = &reference
         && r.manifest.0 == model3
@@ -488,6 +513,34 @@ pub fn prepare_with_reference(
         job.add(manifest_file, &ayatsuri_import::cubism_json(&model3));
     }
     Ok(job)
+}
+
+/// Cubism projects often supply just the parameter effects. Preserve their
+/// order and overrides, then fill in missing mesh groups from the bundle.
+fn merge_reference_groups(
+    groups: &mut Vec<serde_json::Value>,
+    explicit: bool,
+    saved: &[serde_json::Value],
+) -> Result<(), String> {
+    if !explicit {
+        groups.clear();
+    }
+    let mut names = std::collections::HashSet::new();
+    for row in groups.iter().filter(|g| g["Target"] == "ArtMesh") {
+        names.insert(row["Name"].as_str().ok_or("Missing ArtMesh group name")?.to_owned());
+    }
+    for row in saved {
+        if row["Target"] == "ArtMesh" {
+            let name = row["Name"].as_str().ok_or("Missing ArtMesh group name")?;
+            if !names.insert(name.to_owned()) {
+                continue;
+            }
+        } else if explicit {
+            continue;
+        }
+        groups.push(row.clone());
+    }
+    Ok(())
 }
 
 /// The model3.json Groups: the ones the model came with, else the two
@@ -685,6 +738,25 @@ mod tests {
         .unwrap();
         assert_eq!(back, smile);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reference_mesh_groups_survive_parameter_groups_and_respect_project_overrides() {
+        let local = json!({"Target":"Parameter","Name":"Blink","Ids":["P"]});
+        let selected = json!({"Target":"ArtMesh","Name":"Main","Ids":["New"]});
+        let saved = [
+            json!({"Target":"Parameter","Name":"Blink","Ids":["Other"]}),
+            json!({"Target":"ArtMesh","Name":"Main","Ids":["Old"]}),
+            json!({"Target":"ArtMesh","Name":"Blink","Ids":["Eye"]}),
+        ];
+        let mut groups = vec![local.clone(), selected.clone()];
+        merge_reference_groups(&mut groups, true, &saved).unwrap();
+        assert_eq!(groups, [local, selected, saved[2].clone()]);
+        groups.clear();
+        merge_reference_groups(&mut groups, true, &saved).unwrap();
+        assert_eq!(groups, saved[1..]);
+        merge_reference_groups(&mut groups, false, &saved).unwrap();
+        assert_eq!(groups, saved);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! The reference supplies packaging and existing textures. Keyforms,
 //! positions, bindings, visibility, hierarchy and physics edits always
 //! come from the session. No published moc is ever copied into the output.
+use super::mesh_links::Links;
+use ayatsuri_core::mesh_ids::MeshIdMap;
 use ayatsuri_format::model::Model;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +17,7 @@ pub(super) struct Reference {
     pub physics: Option<Vec<u8>>,
     pub display: Option<(Value, Vec<u8>)>,
     pub groups: Option<Vec<Value>>,
+    pub hit_areas: Option<Value>,
 }
 
 fn read_file(root: &Path, rel: &str, suffix: &str) -> Result<Vec<u8>, String> {
@@ -80,6 +83,21 @@ pub(super) fn same_display(a: &Value, b: &Value) -> bool {
     sorted(a.clone()) == sorted(b.clone())
 }
 
+/// Both the live session and a reopened copy can refer to a bundle that
+/// already uses the current IDs or predates a generated mask. Resolve the
+/// available source keys first. Matching below still requires every other
+/// mesh and the exact partner of each complementary mask.
+fn align_ids(model: &Model, original: &mut Model, ids: &MeshIdMap) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ids.inverse().validate(model)?;
+    let present: HashSet<_> = original.art_meshes.iter().map(|m| m.id.as_str()).collect();
+    let active =
+        MeshIdMap::new(ids.rows().into_iter().filter(|(key, _)| present.contains(key.as_str())))?;
+    active.apply(original)
+}
+
 /// A complementary additive pair uses the same artwork twice. Only the
 /// verified partner can supply the new mesh's reference page and UVs. All
 /// original IDs must still appear exactly once, with no other additions.
@@ -120,6 +138,7 @@ impl Reference {
         pngs: &[Vec<u8>],
         session: &crate::session::Session,
         opt: &super::Options,
+        migration: &super::Migration,
     ) -> Result<Self, String> {
         if !path.file_name().is_some_and(|s| s.to_string_lossy().ends_with(".model3.json")) {
             return Err("Select a reference .model3.json file".into());
@@ -137,7 +156,9 @@ impl Reference {
         let refs =
             manifest.get("FileReferences").ok_or("No FileReferences in the reference model")?;
         let raw = read_file(root, text(refs, "Moc")?, ".moc3")?;
-        let original = ayatsuri_import::from_moc3(&raw).map_err(|e| e.to_string())?;
+        let mut original = ayatsuri_import::from_moc3(&raw).map_err(|e| e.to_string())?;
+        let ids = migration.reference_ids.as_ref().unwrap_or(session.mesh_id_changes());
+        align_ids(model, &mut original, ids)?;
         let c = original.canvas;
         let m = model.canvas;
         if [m.width, m.height, m.origin_x, m.origin_y, m.pixels_per_unit]
@@ -176,6 +197,7 @@ impl Reference {
             physics: None,
             display: None,
             groups: None,
+            hit_areas: manifest.get("HitAreas").cloned(),
         };
         let mut used = HashSet::new();
         let mut load = |name: &str, suffix: &str| -> Result<Vec<u8>, String> {
@@ -227,20 +249,15 @@ impl Reference {
                 refdata.expressions.push((name.to_owned(), file.to_owned(), bytes));
             }
         }
+        let links = Links::new(ids, model);
         if let Some(file) = refs.get("UserData").and_then(Value::as_str) {
             let bytes = load(file, ".userdata3.json")?;
-            let doc = parse(&bytes)?;
-            for row in doc.get("UserData").and_then(Value::as_array).ok_or("Invalid user data")? {
-                if text(row, "Target")? == "ArtMesh"
-                    && !model
-                        .art_meshes
-                        .iter()
-                        .any(|m| Some(m.id.as_str()) == row.get("Id").and_then(Value::as_str))
-                {
-                    return Err("User data refers to an unknown mesh".into());
-                }
-            }
-            refdata.user_data = Some((file.to_owned(), bytes));
+            let mut doc = parse(&bytes)?;
+            let changed = links.user_data(&mut doc)?;
+            refdata.user_data = Some((
+                file.to_owned(),
+                if changed { ayatsuri_import::cubism_json(&doc) } else { bytes },
+            ));
         }
         if let Some(file) = refs.get("DisplayInfo").and_then(Value::as_str) {
             let bytes = load(file, ".cdi3.json")?;
@@ -263,7 +280,12 @@ impl Reference {
                 log::info!("reference: edited physics, writing the current rig");
             }
         }
-        refdata.groups = manifest.get("Groups").and_then(Value::as_array).cloned();
+        refdata.groups = manifest
+            .get("Groups")
+            .filter(|g| !g.is_null())
+            .map(|g| g.as_array().cloned().ok_or("Invalid reference Groups"))
+            .transpose()?;
+        links.manifest(refdata.groups.as_deref_mut(), refdata.hit_areas.as_mut())?;
         Ok(refdata)
     }
 }
@@ -315,6 +337,74 @@ fn check_art(src: &[u8], published: &[u8], from_project: bool) -> Result<(), Str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_verified_complement_can_be_absent_from_the_reference() {
+        use ayatsuri_core::{
+            edit::{Target, create_parameter},
+            visibility,
+        };
+        use ayatsuri_import::{Blend, Document, Layer};
+        let layers = ["Light", "Face", "Accessory"]
+            .into_iter()
+            .map(|name| Layer {
+                name: name.into(),
+                groups: vec![],
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+                rgba: vec![255; 8 * 8 * 4],
+                visible: true,
+                opacity: 1.,
+                clip_to_below: false,
+                blend: Blend::NORMAL,
+            })
+            .collect();
+        let mut base = ayatsuri_import::from_layers(&Document {
+            width: 16,
+            height: 16,
+            layers,
+            folders: vec![],
+        })
+        .unwrap()
+        .model;
+        create_parameter(&mut base, "Fade".into(), 0., 0., 1.).unwrap();
+        base.art_meshes[0].masks = vec![1, 2];
+        base.art_meshes[0].flags = ayatsuri_format::model::flags::BLEND_ADDITIVE;
+        let mut current = base.clone();
+        visibility::bind(
+            &mut current,
+            &[Target::ArtMesh(2)],
+            0,
+            visibility::Options {
+                show_at_max: false,
+                collapse_from: Some(0.8),
+                fade_additive: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(visibility::mask_source(&current, 0), Some(1));
+        let ids = MeshIdMap::new([
+            (current.art_meshes[0].id.clone(), "ReducedLight".into()),
+            (current.art_meshes[1].id.clone(), "Light".into()),
+        ])
+        .unwrap();
+        ids.apply(&mut current).unwrap();
+        let mut old = base;
+        align_ids(&current, &mut old, &ids).unwrap();
+        let meshes = reference_meshes(&current, &old).unwrap();
+        assert_eq!(meshes[0].id, "Light");
+        assert_eq!(meshes[1].id, "Light");
+        let mut already_changed = current.clone();
+        align_ids(&current, &mut already_changed, &ids).unwrap();
+        assert!(reference_meshes(&current, &already_changed).is_ok());
+        let bogus = MeshIdMap::new([("Missing".into(), "Nonexistent".into())]).unwrap();
+        assert!(align_ids(&current, &mut old, &bogus).is_err());
+        current.art_meshes[0].positions[0] += 0.1;
+        assert!(reference_meshes(&current, &old).is_err());
+    }
+
     #[test]
     fn reject_changed_art_and_allow_edge_rounding_only_on_cached_pages() {
         fn image_with_pixel(red: u8, alpha: u8) -> Vec<u8> {
