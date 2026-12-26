@@ -4958,6 +4958,129 @@ mod tests {
         }
     }
 
+    #[test]
+    fn visibility_validates_the_entire_selection_before_changing_keys() {
+        use crate::visibility::{self, Error, Options};
+        let mut m = test_model();
+        let t = Target::ArtMesh(0);
+        let before = m.art_meshes[0].binding.clone();
+        assert_eq!(visibility::bind(&mut m, &[t], 0, Options::default()), Err(Error::Bound));
+        assert_eq!(visibility::bind(&mut m, &[t, t], 1, Options::default()), Err(Error::Overlap));
+        assert_eq!(
+            visibility::bind(&mut m, &[t, Target::Part(0)], 1, Options::default()),
+            Err(Error::Unsupported)
+        );
+        for v in [0., 1., 1.5, f32::NAN] {
+            let options = Options { collapse_from: Some(v), ..Default::default() };
+            assert_eq!(visibility::bind(&mut m, &[t], 1, options), Err(Error::InvalidKey));
+        }
+        m.parameters[1].repeat = true;
+        assert_eq!(visibility::bind(&mut m, &[t], 1, Options::default()), Err(Error::Parameter));
+        m.parameters[1].repeat = false;
+        m.parameters[1].blend_shape = true;
+        assert_eq!(visibility::bind(&mut m, &[t], 1, Options::default()), Err(Error::Parameter));
+        assert_eq!(m.art_meshes[0].binding, before);
+        assert_eq!(m.art_meshes[0].opacities, [1., 1.]);
+    }
+
+    #[test]
+    fn visibility_precision_is_checked_before_any_target_is_changed() {
+        use crate::visibility::{self, Error, Options};
+        let mut m = test_model();
+        let targets = [Target::ArtMesh(0)];
+        let old = m.art_meshes[0].binding.clone();
+        m.parameters[1].decimals = 1;
+        m.parameters[1].max = 0.1;
+        for collapse_from in [None, Some(0.05)] {
+            let opt = Options { collapse_from, ..Default::default() };
+            assert_eq!(visibility::preview(&m, &targets, 1, opt), Err(Error::Precision));
+            assert_eq!(visibility::bind(&mut m, &targets, 1, opt), Err(Error::Precision));
+            assert_eq!(m.art_meshes[0].binding, old);
+        }
+    }
+
+    #[test]
+    fn visibility_corrects_only_unreachable_collapse_keys_in_both_directions() {
+        use crate::visibility::{self, Options};
+        for show_at_max in [false, true] {
+            for (decimals, gap, effective) in
+                [(1, 0.01, 0.2), (2, 0.004, 0.02), (3, 0.0005, 0.002), (3, 0.004, 0.004)]
+            {
+                let mut m = test_model();
+                let targets = [Target::ArtMesh(0)];
+                m.parameters[1].decimals = decimals;
+                let near = |v| if show_at_max { v } else { 1. - v };
+                let opt =
+                    Options { show_at_max, collapse_from: Some(near(gap)), ..Default::default() };
+                let preview = visibility::preview(&m, &targets, 1, opt).unwrap();
+                assert_eq!(preview.collapse_from, Some(near(effective)));
+                assert_eq!(visibility::bind(&mut m, &targets, 1, opt), Ok(preview));
+                assert_eq!(m.parameters[1].decimals, decimals);
+                let mut p = crate::Puppet::new(m);
+                for (v, expected) in [(near(1.), 1.), (near(0.), 0.), (near(1.), 1.)] {
+                    p.set_value(1, v);
+                    p.update();
+                    assert_eq!(p.drawables().next().unwrap().opacity, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_additive_is_opt_in_and_does_not_touch_unrelated_layers() {
+        use crate::visibility::{self, Error, Options};
+        use ayatsuri_format::model::flags;
+        let mut m = test_model();
+        let mut glow = m.art_meshes[0].clone();
+        glow.id = "Light".into();
+        glow.flags = flags::BLEND_ADDITIVE;
+        glow.masks = vec![0];
+        m.art_meshes.push(glow);
+        let targets = [Target::ArtMesh(0)];
+        let mut plain = m.clone();
+        let result = visibility::bind(&mut plain, &targets, 1, Options::default()).unwrap();
+        assert!(result.effects.is_empty());
+        assert_eq!(plain.art_meshes[1].opacities, [1., 1.]);
+        let options = Options { fade_additive: true, ..Default::default() };
+        m.art_meshes[1].flags |= flags::INVERTED_MASK;
+        assert_eq!(visibility::bind(&mut m, &targets, 1, options), Err(Error::UnsupportedMask));
+        assert_eq!(m.art_meshes[0].binding.axes.len(), 1);
+        m.art_meshes[1].flags = flags::BLEND_ADDITIVE;
+        let changes = visibility::bind(&mut m, &targets, 1, options).unwrap();
+        assert_eq!(changes.effects, [1]);
+        assert!(changes.split.is_empty());
+        assert_eq!(m.art_meshes[1].opacities, [1., 1., 0., 0.]);
+        assert_eq!(m.art_meshes.len(), 2);
+    }
+
+    #[test]
+    fn visibility_keeps_mask_indices_when_several_lights_need_a_copy() {
+        use crate::visibility::{self, Options};
+        use ayatsuri_format::model::flags;
+        let mut m = test_model();
+        for id in ["First", "Second", "Other"] {
+            let mut a = m.art_meshes[0].clone();
+            a.id = id.into();
+            if id != "Other" {
+                a.flags = flags::BLEND_ADDITIVE;
+                a.masks = vec![0, 3];
+            }
+            m.art_meshes.push(a);
+        }
+        let options =
+            Options { show_at_max: true, collapse_from: Some(0.125), fade_additive: true };
+        let result = visibility::bind(&mut m, &[Target::ArtMesh(0)], 1, options).unwrap();
+        assert_eq!(result.split, [1, 2]);
+        assert_eq!(m.art_meshes.len(), 6);
+        for i in [1, 3] {
+            assert_eq!(visibility::mask_source(&m, i), Some(i + 1));
+            assert_eq!(m.art_meshes[i].masks, [5]);
+            assert_eq!(m.art_meshes[i + 1].masks, [0, 5]);
+            m.art_meshes[i].opacities[0] *= 0.5;
+            assert!(visibility::mask_source(&m, i).is_none());
+        }
+    }
+
     fn x_at(model: &Model, a: f32, b: f32) -> f32 {
         let mut p = Puppet::new(model.clone());
         p.set_value(0, a);

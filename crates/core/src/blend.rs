@@ -8,6 +8,13 @@
 
 use ayatsuri_format::model::{Binding, CurveKind};
 
+/// The editor must place new keys far enough apart for the runtime to reach
+/// them and interpolate between them at this parameter's precision.
+pub(crate) fn key_tolerances(decimals: i32) -> (f32, f32) {
+    let snap = 0.1f32.powi(decimals.clamp(0, 10));
+    (snap, snap * 1.5)
+}
+
 /// Where a value sits on one axis's keys.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Segment {

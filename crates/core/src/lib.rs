@@ -37,6 +37,7 @@ pub mod shapes;
 pub mod skin;
 pub mod sphere;
 pub mod stroke_mesh;
+pub mod visibility;
 
 use ayatsuri_format::model::{
     ArtMesh, Blend, BlendShape, BoneData, DeformerKind, Model, Parameter, RotationData,
@@ -261,14 +262,7 @@ struct Cache {
 impl Puppet {
     pub fn new(model: Model) -> Self {
         let values: Vec<f32> = model.parameters.iter().map(|p| p.default).collect();
-        let eps = model
-            .parameters
-            .iter()
-            .map(|p| {
-                let snap = 0.1f32.powi(p.decimals.clamp(0, 10));
-                (snap, snap * 1.5)
-            })
-            .collect();
+        let eps = model.parameters.iter().map(|p| blend::key_tolerances(p.decimals)).collect();
 
         let n_parts = model.parts.len();
         let n_defs = model.deformers.len();
