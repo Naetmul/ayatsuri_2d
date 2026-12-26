@@ -69,6 +69,7 @@ pub struct Form {
 }
 
 pub struct Mesh {
+    pub samples: Option<Sampled>,
     pub id: String,
     pub name: String,
     pub parts: Vec<String>,
@@ -77,6 +78,7 @@ pub struct Mesh {
     /// The layer's place on the canvas: x, y, width, height.
     pub rect: [i32; 4],
     pub png: Vec<u8>,
+    pub atlas: Option<(String, Vec<f32>)>,
     /// Resting points in canvas pixels, and the triangles over them.
     pub points: Vec<f32>,
     pub triangles: Vec<u16>,
@@ -125,6 +127,7 @@ pub enum DeformerKind {
 }
 
 pub struct Deformer {
+    pub samples: Option<Sampled>,
     pub uuid: String,
     pub id: String,
     /// The name the rigger gave it (Cubism's localName), apart from the ID.
@@ -191,8 +194,14 @@ pub struct PhysGroup {
     pub angle: [f32; 3],
 }
 
+pub struct Sampled {
+    pub bindings: Vec<Binding>,
+    pub forms: Vec<Form>,
+}
+
 pub struct Extract {
     pub canvas: (u32, u32),
+    pub published: super::published::Settings,
     /// Bottom of the palette first.
     pub meshes: Vec<Mesh>,
     /// Parents before children.
@@ -262,9 +271,13 @@ impl Ctx<'_> {
     /// their original's form guids, so a lookup across the whole file would
     /// hand a copy its original's forms; own forms come first.
     fn own_forms(&self, src: usize) -> HashMap<String, usize> {
+        self.form_list(src, "keyforms")
+    }
+
+    fn form_list(&self, src: usize, field: &str) -> HashMap<String, usize> {
         let doc = self.doc;
         let mut out = HashMap::new();
-        let Some(list) = doc.field_raw(src, "keyforms") else { return out };
+        let Some(list) = doc.field(src, field) else { return out };
         for f in doc.items(list) {
             let Some(acf) = ac_form(doc, f) else { continue };
             let Some(g) = doc.field_raw(acf, "guid") else { continue };
@@ -281,9 +294,46 @@ impl Ctx<'_> {
     /// node). The forms sit in the object's keyforms after the grid's.
     fn morph_targets(&self, ctrl: usize, src: usize) -> Vec<(String, f32, usize)> {
         let doc = self.doc;
-        let own = self.own_forms(src);
         let mut out = Vec::new();
-        let Some(set) = doc.field(ctrl, "keyformMorphTargetSet") else { return out };
+        if let Some(set) = doc.field(ctrl, "keyformMorphTargetSet") {
+            out = self.shape_entries(set, &self.own_forms(src), true);
+        }
+        // The generated positions for blend shape interpolation are attached
+        // to the owner, separate from both the grid and the hand-drawn keys.
+        // Keep the stored f32 samples: fitting a new curve loses information.
+        if let Some(extensions) = doc.field(ctrl, "_extensions") {
+            for ext in doc.items(extensions) {
+                if doc.node(ext).is_none_or(|n| n.tag != "CExtendedInterpolationExtension") {
+                    continue;
+                }
+                let Some(set) = doc.field(ext, "_extendedKeyformMorphTargetSet") else { continue };
+                let owned = self.form_list(ext, "morphTargetExtendedKeyforms");
+                for (param, key, form) in self.shape_entries(set, &owned, false) {
+                    // Explicit edits win over stale generated entries. Never
+                    // attach another object's samples solely by a shared GUID.
+                    if key != 0.0
+                        && key.is_finite()
+                        && out.iter().any(|(p, k, _)| {
+                            p == &param && k.signum() == key.signum() && k.abs() > key.abs()
+                        })
+                        && !out.iter().any(|(p, k, _)| p == &param && (*k - key).abs() < 1e-6)
+                    {
+                        out.push((param, key, form));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn shape_entries(
+        &self,
+        set: usize,
+        own: &HashMap<String, usize>,
+        allow_global: bool,
+    ) -> Vec<(String, f32, usize)> {
+        let doc = self.doc;
+        let mut out = Vec::new();
         let Some(list) = doc.field_raw(set, "_morphTargets") else { return out };
         for t in doc.items(list) {
             let Some(param) = doc
@@ -298,7 +348,11 @@ impl Ctx<'_> {
                 .attr(fg, "xs.ref")
                 .and_then(|r| own.get(r).copied())
                 .or_else(|| doc.uuid_of(fg).and_then(|u| own.get(&u).copied()))
-                .or_else(|| guid_key(doc, fg).and_then(|k| self.forms_by_guid.get(&k).copied()));
+                .or_else(|| {
+                    guid_key(doc, fg)
+                        .filter(|_| allow_global)
+                        .and_then(|k| self.forms_by_guid.get(&k).copied())
+                });
             if let Some(f) = form {
                 out.push((param, key, f));
             }
@@ -340,6 +394,94 @@ impl Ctx<'_> {
         let Some(grid) = doc.field(ctrl, "keyformGridSource") else {
             return (Vec::new(), Vec::new());
         };
+        self.grid_entries(grid, &self.own_forms(src), true)
+    }
+
+    /// Read the *optional* baked grid independently. Never replace the
+    /// artist's editable axes or use another owner's similarly named forms.
+    fn samples(
+        &self,
+        ctrl: usize,
+        src: usize,
+        axes: &[Binding],
+        base: &[(Vec<usize>, usize)],
+        parse: impl Fn(Vec<usize>, usize) -> Form,
+    ) -> Option<Sampled> {
+        if !axes.iter().any(|a| a.curve.is_some()) {
+            return None;
+        }
+        let doc = self.doc;
+        let extensions = doc.field(ctrl, "_extensions")?;
+        let ext = doc
+            .items(extensions)
+            .into_iter()
+            .find(|&i| doc.node(i).is_some_and(|n| n.tag == "CExtendedInterpolationExtension"))?;
+        let grid = doc.field(ext, "extendedKeyformGridSource")?;
+        let added = self.form_list(ext, "normalExtendedKeyforms");
+        if added.is_empty() {
+            return None;
+        }
+        let mut own = added;
+        own.extend(self.own_forms(src));
+        let (mut bindings, entries) = self.grid_entries(grid, &own, false);
+        if axes.len() != bindings.len() || entries.len() <= base.len() || entries.len() > 65536 {
+            return None;
+        }
+        let mut count = 1usize;
+        for (a, b) in axes.iter().zip(&mut bindings) {
+            if a.param != b.param
+                || a.keys.is_empty()
+                || !b.keys.iter().all(|k| k.is_finite())
+                || b.keys.windows(2).any(|w| w[0] >= w[1])
+                || !a.keys.iter().all(|k| b.keys.contains(k))
+            {
+                return None;
+            }
+            let points = a.curve.map_or(0, |kind| usize::from(kind.points()));
+            if b.keys.len() != a.keys.len() + (a.keys.len() - 1) * points {
+                return None;
+            }
+            b.curve = None; // already sampled
+            count = count.checked_mul(b.keys.len())?;
+        }
+        if count != entries.len() {
+            return None;
+        }
+        let mut at = HashMap::new();
+        for (coords, f) in &entries {
+            if coords.len() != bindings.len()
+                || coords.iter().zip(&bindings).any(|(i, b)| *i >= b.keys.len())
+                || at.insert(coords.as_slice(), *f).is_some()
+            {
+                return None;
+            }
+        }
+        // Stale grids survive some Cubism edits. All authored anchors must
+        // be the exact same owned form nodes at the same parameter values.
+        for (coords, f) in base {
+            let mapped: Vec<_> = coords
+                .iter()
+                .zip(axes)
+                .zip(&bindings)
+                .map(|((&i, a), b)| {
+                    let k = a.keys.get(i)?;
+                    b.keys.iter().position(|x| x == k)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if at.get(mapped.as_slice()) != Some(f) {
+                return None;
+            }
+        }
+        Some(Sampled { bindings, forms: entries.into_iter().map(|(c, f)| parse(c, f)).collect() })
+    }
+
+    fn grid_entries(
+        &self,
+        grid: usize,
+        own: &HashMap<String, usize>,
+        allow_global: bool,
+    ) -> (Vec<Binding>, Vec<(Vec<usize>, usize)>) {
+        let doc = self.doc;
         let mut bindings = Vec::new();
         let mut slot: HashMap<String, usize> = HashMap::new();
         if let Some(blist) = doc.field_raw(grid, "keyformBindings") {
@@ -359,9 +501,7 @@ impl Ctx<'_> {
                     .uuid_field(b, "parameterGuid")
                     .and_then(|u| self.param_of_uuid.get(&u).cloned())
                     .unwrap_or_default();
-                // extended interpolation: the object keeps its own keys and
-                // the setting; the keys Cubism adds along the curve live in
-                // an extension, which is left for the curve to draw again
+                // Keep curve settings on the editable, sparse grid.
                 let points = doc.int_field(b, "insertPointCount").unwrap_or(5).clamp(1, 20) as u8;
                 let scale = doc.float_field(b, "extendedInterpolationScale").unwrap_or(1.0);
                 let curve = match doc
@@ -380,7 +520,6 @@ impl Ctx<'_> {
                 }
             }
         }
-        let own = self.own_forms(src);
         let mut out = Vec::new();
         let Some(kogs) = doc.field_raw(grid, "keyformsOnGrid") else { return (bindings, out) };
         for kog in doc.items(kogs) {
@@ -404,7 +543,11 @@ impl Ctx<'_> {
                 .attr(fg, "xs.ref")
                 .and_then(|r| own.get(r).copied())
                 .or_else(|| doc.uuid_of(fg).and_then(|u| own.get(&u).copied()))
-                .or_else(|| guid_key(doc, fg).and_then(|k| self.forms_by_guid.get(&k).copied()));
+                .or_else(|| {
+                    guid_key(doc, fg)
+                        .filter(|_| allow_global)
+                        .and_then(|k| self.forms_by_guid.get(&k).copied())
+                });
             if let Some(f) = form {
                 out.push((coords, f));
             }
@@ -619,6 +762,7 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
                 }
                 f
             };
+            let samples = if is_warp { cx.samples(ctrl, el, &bindings, &kfs, parse) } else { None };
             let forms: Vec<Form> = kfs.into_iter().map(|(c, f)| parse(c, f)).collect();
             let shapes: Vec<(String, f32, Form)> = cx
                 .morph_targets(ctrl, el)
@@ -643,6 +787,7 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
                     .map(str::to_string),
             );
             deformers.push(Deformer {
+                samples,
                 visible: doc.bool_field(ctrl, "isVisible", true),
                 locked: doc.bool_field(ctrl, "isLocked", false),
                 uuid,
@@ -900,10 +1045,18 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
             mesh_flags |= flags::INVERTED_MASK;
         }
         let mut layer = None;
+        let mut atlas = None;
         if let Some(exts) = doc.field_raw(ctrl, "_extensions") {
             for ext in doc.items(exts) {
                 if doc.node(ext).map(|n| n.tag.as_str()) != Some("CTextureInputExtension") {
                     continue;
+                }
+                if let Some(region) = doc.field(ext, "currentTextureInputData")
+                    && doc.node(region).is_some_and(|n| n.tag == "CTextureInput_TextureAtlasRegion")
+                    && let Some(id) = doc.uuid_field(region, "textureAtlasGuid")
+                    && let Some(uvs) = doc.field(el, "uvs")
+                {
+                    atlas = Some((id, doc.floats(uvs)));
                 }
                 if let Some(tis) = doc.field_raw(ext, "_textureInputs") {
                     for ti in doc.items(tis) {
@@ -957,6 +1110,7 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
                 reflect: [false, false],
             }
         };
+        let samples = cx.samples(ctrl, el, &bindings, &kfs, parse);
         let forms: Vec<Form> = kfs.into_iter().map(|(c, f)| parse(c, f)).collect();
         let shapes: Vec<(String, f32, Form)> = cx
             .morph_targets(ctrl, el)
@@ -968,6 +1122,7 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
         raws.push(Raw {
             mesh: Mesh {
                 id: mid,
+                samples,
                 name,
                 visible: doc.bool_field(ctrl, "isVisible", true),
                 locked: doc.bool_field(ctrl, "isLocked", false),
@@ -975,6 +1130,7 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
                 deformer: parent_uuid(draw_src),
                 rect,
                 png,
+                atlas,
                 points: doc.floats(positions),
                 triangles,
                 clip: Vec::new(),
@@ -1139,5 +1295,16 @@ pub fn extract(caff: &Caff, doc: &Doc) -> Result<Extract, ImportError> {
     if canvas.0 == 0 || canvas.1 == 0 {
         return Err(err("canvas has no size"));
     }
-    Ok(Extract { canvas, meshes, deformers, params, physics_fps, physics, glues, parts: part_list })
+    let published = super::published::settings(doc, caff, &meshes, &cx.param_of_uuid);
+    Ok(Extract {
+        canvas,
+        meshes,
+        deformers,
+        params,
+        physics_fps,
+        physics,
+        glues,
+        parts: part_list,
+        published,
+    })
 }

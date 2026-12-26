@@ -111,7 +111,7 @@ pub struct Parameter {
 
 /// One interpolation axis of a binding: a parameter and the key values at
 /// which keyforms exist. Keys are strictly increasing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BindingAxis {
     pub parameter: u32,
     pub keys: Vec<f32>,
@@ -123,7 +123,7 @@ pub struct BindingAxis {
 /// with the FIRST axis varying fastest:
 /// `keyform = sum(key_index[i] * stride[i])`, `stride[0] = 1`,
 /// `stride[i+1] = stride[i] * keys[i].len()`. No axes means one keyform.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
     pub axes: Vec<BindingAxis>,
     /// Extended interpolation on some of the axes (Cubism 4.0): keyforms

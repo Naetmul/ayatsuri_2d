@@ -15,8 +15,10 @@ use ayatsuri_format::model::{
 };
 
 use super::extract::{self, Extract, Form};
+mod samples;
 use crate::ImportError;
 use crate::layers::{self, Document, Imported, Layer};
+pub use samples::SavedCurves;
 
 fn err(msg: impl Into<String>) -> ImportError {
     ImportError::Export(format!("cmo3: {}", msg.into()))
@@ -39,6 +41,11 @@ enum Space {
 /// What comes back from a project.
 pub struct Cmo3 {
     pub imported: Imported,
+    /// Preserve explicit order and empty groups instead of inferring them.
+    pub effect_groups: Option<Vec<(String, String, Vec<String>)>>,
+    pub folder_ids: std::collections::HashMap<String, String>,
+    pub used_saved_atlas: bool,
+    pub saved_curves: SavedCurves,
     /// Display names, parallel to the model's parameters.
     pub param_names: Vec<String>,
     /// Parameter folders in palette order: name and member indices.
@@ -155,6 +162,10 @@ fn shapes_of(
         }
         out.push(shape);
     }
+    // Cubism sums simultaneous blend shapes in parameter order. The XML
+    // morph target set itself can list them in a different order. Adding
+    // the same f32 deltas in another order changes the last few bits.
+    out.sort_by_key(|s| s.parameter);
     Ok(out)
 }
 
@@ -179,7 +190,7 @@ fn colors_of(forms: &[extract::Form], slots: &[usize], n: usize) -> (Vec<f32>, V
     (mul, scr)
 }
 
-pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
+fn pack_layers(ex: &Extract) -> Result<Imported, ImportError> {
     let (cw, ch) = ex.canvas;
 
     // 1. one padded layer per art mesh, named by its unique id, so the
@@ -231,7 +242,41 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         });
     }
     let document = Document { width: cw, height: ch, layers: layers_in, folders: Vec::new() };
-    let imported = layers::build_atlas(&document)?;
+    layers::build_atlas(&document)
+}
+
+pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
+    let (w, h) = (ex.canvas.0 as f32, ex.canvas.1 as f32);
+    let (ox, oy) = ex.published.origin.unwrap_or((0.5, 0.5));
+    let canvas = ayatsuri_format::model::Canvas {
+        width: w,
+        height: h,
+        origin_x: ox * w,
+        origin_y: oy * h,
+        pixels_per_unit: ex.published.ppu.unwrap_or(h),
+    };
+    let cached = ex.published.atlas.take().and_then(|pages| pages.import(&ex.meshes, canvas));
+    let used_saved_atlas = cached.is_some();
+    let imported = if let Some(cached) = cached {
+        log::info!(
+            "cmo3: using {} project atlas page(s) and stored mesh UVs",
+            cached.textures.len()
+        );
+        cached
+    } else {
+        let mut packed = pack_layers(&ex)?;
+        let old = packed.model.canvas;
+        for mesh in &mut packed.model.art_meshes {
+            for [x, y] in mesh.positions.as_chunks_mut::<2>().0 {
+                *x = (*x * old.pixels_per_unit + old.origin_x - canvas.origin_x)
+                    / canvas.pixels_per_unit;
+                *y = (*y * old.pixels_per_unit + old.origin_y - canvas.origin_y)
+                    / canvas.pixels_per_unit;
+            }
+        }
+        packed.model.canvas = canvas;
+        packed
+    };
     let mut model: Model = imported.model;
     // the part a palette path names: the importer made one part per
     // distinct path, named by its last segment, parents first
@@ -309,7 +354,9 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
     let c = model.canvas;
     let ppu = c.pixels_per_unit.max(1e-6);
     let to = |space: Space, x: f32, y: f32| match space {
-        Space::Root => ((x - c.origin_x) / ppu, (y - c.origin_y) / ppu),
+        // Cubism computes the inverse once in f32. Dividing every point
+        // directly rounds a substantial fraction of the grid differently.
+        Space::Root => ((x - c.origin_x) * ppu.recip(), (y - c.origin_y) * ppu.recip()),
         Space::Warp => (x, y),
         Space::Rotation | Space::RotationInWarp => (x / ppu, y / ppu),
     };
@@ -360,6 +407,7 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
             None => (None, Space::Root),
         }
     };
+    let mut saved_curves = SavedCurves::default();
     for d in &ex.deformers {
         let (parent, space) = parent_of(d.parent.as_deref(), &kinds);
         if parent.is_some_and(|p| p as usize >= kinds.len()) {
@@ -470,6 +518,20 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
             screen: colors_of(&d.forms, &slots, n).1,
             blend_shapes,
         });
+        if let Some(sample) = &d.samples
+            && let Some(target) = model.deformers.last()
+        {
+            saved_curves.remember_warp(
+                model.deformers.len() - 1,
+                target,
+                sample,
+                &param_ids,
+                |p| convert(space, p),
+            );
+        }
+        if matches!(space, Space::Rotation | Space::RotationInWarp) {
+            saved_curves.remember_pixels(&d.id, &d.forms, &slots, d.samples.as_ref(), &param_ids);
+        }
     }
 
     // 4. meshes: uvs from the layer the importer packed, then every keyform
@@ -482,24 +544,30 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         let am = model.art_meshes.get_mut(k).ok_or_else(|| err("mesh index"))?;
         am.flags = m.flags;
         am.blend = m.blend;
-        // the importer's quad maps model units to atlas uvs; read each
-        // point's uv off it at the mesh's resting canvas position
-        let q = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
-        let (p0, p2) = (
-            (q(&am.positions, 0), q(&am.positions, 1)),
-            (q(&am.positions, 4), q(&am.positions, 5)),
-        );
-        let (t0, t2) = ((q(&am.uvs, 0), q(&am.uvs, 1)), (q(&am.uvs, 4), q(&am.uvs, 5)));
-        let (dx, dy) = (
-            (p2.0 - p0.0).abs().max(1e-6).copysign(p2.0 - p0.0),
-            (p2.1 - p0.1).abs().max(1e-6).copysign(p2.1 - p0.1),
-        );
-        let mut uvs = Vec::with_capacity(m.points.len());
-        for p in m.points.as_chunks::<2>().0 {
-            let (x, y) = to(Space::Root, p[0], p[1]);
-            uvs.push(t0.0 + (x - p0.0) / dx * (t2.0 - t0.0));
-            uvs.push(t0.1 + (y - p0.1) / dy * (t2.1 - t0.1));
-        }
+        let uvs = if used_saved_atlas {
+            am.parent_part = part_index(&m.parts);
+            std::mem::take(&mut am.uvs)
+        } else {
+            // the importer's quad maps model units to atlas uvs; read each
+            // point's uv off it at the mesh's resting canvas position
+            let q = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
+            let (p0, p2) = (
+                (q(&am.positions, 0), q(&am.positions, 1)),
+                (q(&am.positions, 4), q(&am.positions, 5)),
+            );
+            let (t0, t2) = ((q(&am.uvs, 0), q(&am.uvs, 1)), (q(&am.uvs, 4), q(&am.uvs, 5)));
+            let (dx, dy) = (
+                (p2.0 - p0.0).abs().max(1e-6).copysign(p2.0 - p0.0),
+                (p2.1 - p0.1).abs().max(1e-6).copysign(p2.1 - p0.1),
+            );
+            let mut uvs = Vec::with_capacity(m.points.len());
+            for p in m.points.as_chunks::<2>().0 {
+                let (x, y) = to(Space::Root, p[0], p[1]);
+                uvs.push(t0.0 + (x - p0.0) / dx * (t2.0 - t0.0));
+                uvs.push(t0.1 + (y - p0.1) / dy * (t2.1 - t0.1));
+            }
+            uvs
+        };
         let per = m.points.len();
         if per == 0 || per / 2 > u16::MAX as usize {
             return Err(err(format!("{}: {} points", m.id, per / 2)));
@@ -557,6 +625,12 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         .map_err(err)?;
         am.parent_deformer = parent;
         am.id = m.id.clone();
+        if let Some(sample) = &m.samples {
+            saved_curves.remember_mesh(k, am, sample, &param_ids, |p| convert(space, p));
+        }
+        if matches!(space, Space::Rotation | Space::RotationInWarp) {
+            saved_curves.remember_pixels(&m.id, &m.forms, &slots, m.samples.as_ref(), &param_ids);
+        }
         // Cubism's eye toggle is a view setting; hidden meshes still export
         am.visible = true;
         am.masks = m
@@ -758,6 +832,10 @@ pub fn build(ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
     }
 
     Ok(Cmo3 {
+        folder_ids: ex.published.folder_ids,
+        saved_curves,
+        effect_groups: ex.published.groups,
+        used_saved_atlas,
         keep,
         hidden,
         combined,

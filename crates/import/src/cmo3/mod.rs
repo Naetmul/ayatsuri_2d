@@ -9,11 +9,12 @@ mod caffw;
 mod check;
 mod extract;
 mod patch;
+mod published;
 mod write;
 mod xml;
 mod xmlw;
 
-pub use build::Cmo3;
+pub use build::{Cmo3, SavedCurves};
 pub use patch::{Patched, cmo3_hash, to_cmo3_onto};
 pub use write::{Cmo3Editing, Cmo3Editor, Cmo3Export, to_cmo3, to_cmo3_for};
 
