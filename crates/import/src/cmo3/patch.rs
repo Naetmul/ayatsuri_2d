@@ -9,10 +9,11 @@
 //! touched goes out as it came in.
 //!
 //! What can be changed this way is values: keyform shapes, opacities, draw
-//! orders, colours, rotation keys, parameter ranges and names. A change of
-//! structure (an object added or removed, keys added, a mesh redrawn, a
-//! new parent) is not patched; the caller writes the project from the
-//! model instead, as it does when there is no source at all.
+//! orders, colours, rotation keys, parameter ranges and names. New parameters
+//! may follow the existing ones in the root or an existing folder. Other
+//! structural edits are reported to the caller before it writes any file.
+
+mod parameters;
 
 use std::collections::{HashMap, HashSet};
 
@@ -379,7 +380,8 @@ pub fn to_cmo3_onto(
     let base = from_cmo3(source, x.name)?;
     let (now, was) = (x.model, &base.imported.model);
 
-    // 1. the same objects, in the same order
+    // 1. Existing indices must still name the same objects. The parameter
+    //    dialog appends. No old binding has to be moved or renumbered.
     let ids = |m: &Model| -> [Vec<String>; 4] {
         [
             m.parameters.iter().map(|p| p.id.clone()).collect(),
@@ -389,10 +391,11 @@ pub fn to_cmo3_onto(
         ]
     };
     let (ids_now, ids_was) = (ids(now), ids(was));
-    for (kind, (a, b)) in
-        ["parameters", "parts", "deformers", "art meshes"].iter().zip(ids_now.iter().zip(&ids_was))
+    for (kind, (a, b)) in ["parameters", "parts", "deformers", "art meshes"]
+        .into_iter()
+        .zip(ids_now.iter().zip(&ids_was))
     {
-        if a != b {
+        if a != b && !(kind == "parameters" && a.starts_with(b)) {
             return rebuild(format!("the {kind} are not the ones the project has"));
         }
     }
@@ -414,10 +417,25 @@ pub fn to_cmo3_onto(
             return rebuild(format!("the {what} changed"));
         }
     }
-    if folders(x.param_groups, now.parameters.len())
-        != folders(&base.param_groups, now.parameters.len())
-    {
+    let old_count = was.parameters.len();
+    if folders(x.param_groups, old_count) != folders(&base.param_groups, old_count) {
         return rebuild("the parameter folders changed".into());
+    }
+    // The editor supplies this side data even when the runtime model did
+    // not change. Never return the old bytes and silently drop those edits.
+    if let Some(keep) = x.editing.keep {
+        if x.textures != base.imported.textures {
+            return rebuild("the texture pages changed".into());
+        }
+        if x.editing.hidden_meshes != base.hidden[0]
+            || x.editing.hidden_parts != base.hidden[1]
+            || x.editing.hidden_deformers != base.hidden[2]
+        {
+            return rebuild("the editor visibility settings changed".into());
+        }
+        if keep != &base.keep || x.editing.combined != base.combined {
+            return rebuild("the editor attributes or paired parameters changed".into());
+        }
     }
     // 3. which objects changed, and only in their values
     let mut params = Vec::new();
@@ -458,11 +476,15 @@ pub fn to_cmo3_onto(
             for (i, id) in ids.iter().enumerate() {
                 let (new, old) = (a.get(i), b.get(i));
                 if let Some(new) = new.filter(|n| Some(*n) != old && !n.is_empty()) {
+                    // Session shows the ID when the original display name was blank.
+                    if field == "name" && old.is_some_and(String::is_empty) && new == id {
+                        continue;
+                    }
                     renames.push((tag(i), id.clone(), field, new.clone()));
                 }
             }
         };
-    named(&|_| "CParameterSource", "name", &ids_now[0], x.param_names, &base.param_names);
+    named(&|_| "CParameterSource", "name", &ids_was[0], x.param_names, &base.param_names);
     named(&|_| "CPartSource", "localName", &ids_now[1], x.part_names, &base.imported.part_names);
     named(&|i| tag_of(now, i), "localName", &ids_now[2], x.deformer_names, &base.deformer_names);
     named(&|_| "CArtMeshSource", "localName", &ids_now[3], x.mesh_names, &base.imported.mesh_names);
@@ -471,7 +493,8 @@ pub fn to_cmo3_onto(
     if editor == Cmo3Editor::V52 && project.target_version_no().is_some_and(|v| v > TARGET_5_0) {
         return rebuild("the project needs Cubism 5.3".into());
     }
-    if params.is_empty() && changed.is_empty() && renames.is_empty() {
+    let added = now.parameters.len() - old_count;
+    if added == 0 && params.is_empty() && changed.is_empty() && renames.is_empty() {
         return Ok(Patched::Done { bytes: source.to_vec(), changed: 0 });
     }
     let Some(root) = project.graph.root.clone() else {
@@ -579,7 +602,12 @@ pub fn to_cmo3_onto(
             return rebuild(format!("{id} has no name to change"));
         }
     }
+    if added > 0
+        && let Err(why) = parameters::append(&project, x, old_count, cmo3_hash(source))
+    {
+        return rebuild(why);
+    }
     project.graph.root = Some(root);
     let bytes = project.write().map_err(|e| ImportError::Export(e.to_string()))?;
-    Ok(Patched::Done { bytes, changed: changed.len() + params.len() + renames.len() })
+    Ok(Patched::Done { bytes, changed: changed.len() + params.len() + renames.len() + added })
 }

@@ -77,9 +77,13 @@ const ROOT_DEFORMER_UUID: &str = "71fae776-e218-4aee-873e-78e8ac0cb48a";
 const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Deterministic uuids, so the same model writes the same project.
-struct Ids(u64);
+pub(super) struct Ids(u64);
 
 impl Ids {
+    pub(super) fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
     fn next(&mut self) -> u64 {
         // xorshift64*, seeded from the model name
         let mut x = self.0;
@@ -90,7 +94,7 @@ impl Ids {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn uuid(&mut self) -> String {
+    pub(super) fn uuid(&mut self) -> String {
         let (a, b) = (self.next(), self.next());
         let hi = (a & 0xffff_ffff_ffff_0fff) | 0x4000;
         let lo = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
@@ -1437,7 +1441,7 @@ fn write_project(
     t.share(blend);
     let opts = t.obj_with("hash_map", &[("keyType", "string".into())]);
     t.share(opts);
-    let mut ids = Ids(seed | 1);
+    let mut ids = Ids::new(seed);
     let root_deformer = t.guid("CDeformerGuid", ROOT_DEFORMER_UUID, "ROOT");
     let zero_deformer = t.guid("CDeformerGuid", ZERO_UUID, "NOT INITIALIZED");
     let lg = ids.uuid();

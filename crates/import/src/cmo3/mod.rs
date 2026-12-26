@@ -1204,6 +1204,131 @@ mod tests {
         assert_eq!(m.glues.len(), n.glues.len());
     }
 
+    fn export_of(c: &Cmo3) -> Cmo3Export<'_> {
+        Cmo3Export {
+            name: "curve",
+            model: &c.imported.model,
+            textures: &c.imported.textures,
+            param_names: &c.param_names,
+            part_names: &c.imported.part_names,
+            mesh_names: &c.imported.mesh_names,
+            deformer_names: &c.deformer_names,
+            param_groups: &c.param_groups,
+            editing: Cmo3Editing {
+                keep: Some(&c.keep),
+                hidden_meshes: &c.hidden[0],
+                hidden_parts: &c.hidden[1],
+                hidden_deformers: &c.hidden[2],
+                combined: &c.combined,
+            },
+        }
+    }
+
+    fn patch_project(c: &Cmo3, source: &[u8]) -> Patched {
+        to_cmo3_onto(&export_of(c), Cmo3Editor::Latest, source).unwrap()
+    }
+
+    #[test]
+    fn appended_parameters_keep_shared_guids_folders_curves_and_layers() {
+        let (seed, _) = written(&curved_model());
+        let mut base = from_cmo3(&seed, "curve").unwrap();
+        base.param_groups = vec![("Motion".into(), vec![0])];
+        let original = to_cmo3(&export_of(&base)).unwrap();
+        let mut c = from_cmo3(&original, "curve").unwrap();
+        let Patched::Done { bytes, changed: 0 } = patch_project(&c, &original) else {
+            panic!("an unchanged project must not be rebuilt");
+        };
+        assert!(bytes == original);
+        let original_meshes = serde_json::to_value(&c.imported.model.art_meshes).unwrap();
+        let old = c.imported.model.parameters.len();
+        let first = ayatsuri_core::edit::create_parameter(
+            &mut c.imported.model,
+            "ParamAdded".into(),
+            -1.0,
+            0.25,
+            1.0,
+        )
+        .unwrap();
+        c.param_names.push("A & B <검사>".into());
+        c.param_groups[0].1.push(first as u32);
+        let second = ayatsuri_core::edit::create_parameter(
+            &mut c.imported.model,
+            "ParamRoot".into(),
+            0.0,
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        c.param_groups.push(("Other".into(), vec![second as u32]));
+        let Patched::Done { bytes, changed: 2 } = patch_project(&c, &original) else {
+            panic!("appending parameters must preserve the project");
+        };
+        let out = from_cmo3(&bytes, "curve").unwrap();
+        assert_eq!(out.imported.model.parameters.len(), old + 2);
+        assert_eq!(out.imported.model.parameters[first].default, 0.25);
+        assert_eq!(out.param_names[first], "A & B <검사>");
+        assert_eq!(out.param_names[second], "ParamRoot");
+        assert_eq!(out.param_groups, vec![("Motion".into(), vec![0, first as u32])]);
+        assert_eq!(serde_json::to_value(&out.imported.model.art_meshes).unwrap(), original_meshes);
+        assert_eq!(out.keep, c.keep);
+        let src = ::cmo3::Cmo3Model::read(&original).unwrap();
+        let result = ::cmo3::Cmo3Model::read(&bytes).unwrap();
+        for entry in &src.archive.entries {
+            if entry.tag != ::cmo3::caff::TAG_MAIN_XML {
+                assert_eq!(result.archive.by_path(&entry.path).unwrap().content, entry.content);
+            }
+        }
+        assert_eq!(result.objects_with_tag("CParameterGuid").len(), old + 2);
+        assert_eq!(result.objects_with_tag("TrackCursorSetting").len(), old + 2);
+        let xml = std::str::from_utf8(result.stored_main_xml().unwrap()).unwrap();
+        assert_eq!(xml.matches("<CArtMeshForm>").count(), 13);
+        let Patched::Done { bytes: saved, changed: 0 } = patch_project(&out, &bytes) else {
+            panic!("an unchanged second save must be lossless");
+        };
+        assert!(saved == bytes);
+    }
+
+    #[test]
+    fn preserving_a_project_does_not_silently_discard_editor_changes() {
+        let (bytes, _) = written(&curved_model());
+        let mut c = from_cmo3(&bytes, "curve").unwrap();
+        c.hidden[0].push(0);
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+        c.hidden[0].pop();
+        c.keep.locked_meshes.push(c.imported.model.art_meshes[0].id.clone());
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+        c.keep.locked_meshes.pop();
+        c.imported.textures[0].push(0);
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+    }
+
+    #[test]
+    fn unsafe_parameter_edits_are_reported_instead_of_changing_the_source() {
+        let (bytes, _) = written(&curved_model());
+        let mut c = from_cmo3(&bytes, "curve").unwrap();
+        let i = ayatsuri_core::edit::create_parameter(
+            &mut c.imported.model,
+            "ParamNew".into(),
+            0.0,
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        c.param_groups.push(("Missing".into(), vec![i as u32]));
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+        c.param_groups.clear();
+        c.imported.model.parameters[i].default = f32::NAN;
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+        c.imported.model.parameters[i].default = 0.0;
+        c.imported.model.parameters.swap(0, i);
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+        c.imported.model.parameters.swap(0, i);
+        c.imported.model.parameters[i].id = c.imported.model.parameters[0].id.clone();
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+        c.imported.model.parameters.clear();
+        assert!(matches!(patch_project(&c, &bytes), Patched::Rebuild(_)));
+    }
+
     #[test]
     fn an_export_onto_its_source_changes_only_what_changed() {
         let Some(bytes) = corpus("Raiuji Vtuber model2.cmo3") else { return };
