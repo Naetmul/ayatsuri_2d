@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::session::Session;
+pub(crate) mod cmo3;
 mod reference;
 
 pub struct Options {
@@ -352,8 +353,9 @@ pub fn prepare_with_reference(
             let group = s
                 .groups
                 .iter()
-                .position(|g| g.params.contains(&i) && !g.name.is_empty())
-                .map(|gi| group_ids[gi].clone())
+                .zip(&group_ids)
+                .find(|(g, _)| g.params.contains(&i) && !g.name.is_empty())
+                .map(|(_, id)| id.as_str())
                 .unwrap_or_default();
             json!({
                 "Id": p.id,
@@ -361,8 +363,8 @@ pub fn prepare_with_reference(
                 "Name": s.param_names.get(i).cloned().unwrap_or_else(|| p.id.clone()),
             })
         }).collect::<Vec<_>>(),
-        "ParameterGroups": s.groups.iter().enumerate().filter(|(i, _)| !group_ids[*i].is_empty()).map(|(gi, g)| json!({
-            "Id": group_ids[gi],
+        "ParameterGroups": s.groups.iter().zip(&group_ids).filter(|(_, id)| !id.is_empty()).map(|(g, id)| json!({
+            "Id": id,
             "GroupId": "",
             "Name": g.name,
         })).collect::<Vec<_>>(),

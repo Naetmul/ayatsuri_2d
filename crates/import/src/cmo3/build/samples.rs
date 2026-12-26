@@ -65,10 +65,10 @@ impl Grid {
             if pts.len() != per || s >= n {
                 return None;
             }
-            positions[s * per..(s + 1) * per].copy_from_slice(&pts);
-            opacity[s] = form.opacity;
+            positions.get_mut(s * per..(s + 1) * per)?.copy_from_slice(&pts);
+            *opacity.get_mut(s)? = form.opacity;
             if mesh {
-                orders[s] = form.draw_order;
+                *orders.get_mut(s)? = form.draw_order;
             }
         }
         let (multiply, screen) = colors_of(&data.forms, &slots, n);
@@ -150,7 +150,7 @@ impl SavedCurves {
         };
         let mut count = 0;
         for i in 0..model.deformers.len() {
-            let d = &model.deformers[i];
+            let Some(d) = model.deformers.get(i) else { continue };
             if !matches!(d.kind, DeformerKind::Rotation(_))
                 || !d.blend_shapes.is_empty()
                 || d.parent_deformer.is_some_and(|p| {
@@ -178,28 +178,40 @@ impl SavedCurves {
             if warps.is_empty() && meshes.is_empty() {
                 continue;
             }
-            if !warps.iter().all(|&n|{
-                let w=&model.deformers[n];
-                w.binding.curves.is_empty() && w.blend_shapes.is_empty() &&
-                    matches!(&w.kind,DeformerKind::Warp(data) if unchanged(&w.id,&data.positions))
-            }) || !meshes.iter().all(|&n|{
-                let m=&model.art_meshes[n];
-                m.binding.curves.is_empty() && m.blend_shapes.is_empty() && m.skin.is_none() && unchanged(&m.id,&m.positions)
-            }) {continue;}
-            if let DeformerKind::Rotation(r) = &mut model.deformers[i].kind {
-                for scale in &mut r.scales {
-                    *scale *= ppu.recip();
-                }
+            if !warps.iter().all(|&n| {
+                model.deformers.get(n).is_some_and(|w| {
+                    w.binding.curves.is_empty() && w.blend_shapes.is_empty()
+                        && matches!(&w.kind, DeformerKind::Warp(data) if unchanged(&w.id, &data.positions))
+                })
+            }) || !meshes.iter().all(|&n| {
+                model.art_meshes.get(n).is_some_and(|m| {
+                    m.binding.curves.is_empty() && m.blend_shapes.is_empty()
+                        && m.skin.is_none() && unchanged(&m.id, &m.positions)
+                })
+            }) {
+                continue;
+            }
+            let Some(DeformerKind::Rotation(r)) = model.deformers.get_mut(i).map(|d| &mut d.kind)
+            else {
+                continue;
+            };
+            for scale in &mut r.scales {
+                *scale *= ppu.recip();
             }
             for n in warps {
-                let w = &mut model.deformers[n];
-                if let DeformerKind::Warp(data) = &mut w.kind {
-                    data.positions.clone_from(&self.pixels[&w.id]);
+                if let Some(w) = model.deformers.get_mut(n)
+                    && let DeformerKind::Warp(data) = &mut w.kind
+                    && let Some(points) = self.pixels.get(&w.id)
+                {
+                    data.positions.clone_from(points);
                 }
             }
             for n in meshes {
-                let m = &mut model.art_meshes[n];
-                m.positions.clone_from(&self.pixels[&m.id]);
+                if let Some(m) = model.art_meshes.get_mut(n)
+                    && let Some(points) = self.pixels.get(&m.id)
+                {
+                    m.positions.clone_from(points);
+                }
             }
             count += 1;
         }

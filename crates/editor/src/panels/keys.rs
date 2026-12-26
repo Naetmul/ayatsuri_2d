@@ -1107,8 +1107,12 @@ impl EditorUi {
             texture_size: None,
             warnings: None,
             cmo3_editor: ayatsuri_import::Cmo3Editor::default(),
+            cmo3_rebuild: false,
+            cmo3_error: None,
         });
         dlg.tab = tab;
+        dlg.cmo3_rebuild = false;
+        dlg.cmo3_error = None;
         dlg.warnings = None;
         self.export_dlg = Some(dlg);
     }

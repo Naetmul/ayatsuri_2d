@@ -432,7 +432,7 @@ impl Ctx<'_> {
             if a.param != b.param
                 || a.keys.is_empty()
                 || !b.keys.iter().all(|k| k.is_finite())
-                || b.keys.windows(2).any(|w| w[0] >= w[1])
+                || !b.keys.is_sorted_by(|a, b| a < b)
                 || !a.keys.iter().all(|k| b.keys.contains(k))
             {
                 return None;

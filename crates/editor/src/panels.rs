@@ -1819,6 +1819,9 @@ pub(crate) struct ExportDlg {
     pub(crate) warnings: Option<(usize, Vec<String>)>,
     /// cmo3: which Cubism Editor the project is written for.
     pub(crate) cmo3_editor: ayatsuri_import::Cmo3Editor,
+    /// Only rebuild an imported project when explicitly selected for this export.
+    pub(crate) cmo3_rebuild: bool,
+    pub(crate) cmo3_error: Option<String>,
 }
 
 /// The New Model dialog's working copy.
