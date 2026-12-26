@@ -259,6 +259,12 @@ pub fn prepare_with_reference(
     opt: &Options,
     path: Option<&Path>,
 ) -> Result<Job, String> {
+    if path.is_some() {
+        if opt.texture_size.is_some() {
+            return Err("Disable texture resizing before using the published atlas".into());
+        }
+        s.restore_reference_cache()?;
+    }
     let name = safe(&opt.name);
     // inherited clips go out as hidden helper masks, on copies
     // pages no mesh draws from (kept for undo while the model is open)
@@ -276,9 +282,6 @@ pub fn prepare_with_reference(
         }
     }
     let (base_pngs, _) = crate::session::prune_pages(&mut base, s.texture_pngs.clone());
-    if path.is_some() && opt.texture_size.is_some() {
-        return Err("Disable texture resizing before using the published atlas".into());
-    }
     let reference = path
         .map(|file| reference::Reference::open(file, dir, &mut base, &base_pngs, s, opt))
         .transpose()?;
@@ -520,6 +523,45 @@ mod tests {
             });
         }
         Session::create(&egui::Context::default(), "t".into(), String::new(), model).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a local comparison fixture in AYATSURI_TEST_CASE"]
+    fn reference_export_after_native_save_preserves_renamed_model_and_source_data() {
+        let root = PathBuf::from(std::env::var_os("AYATSURI_TEST_CASE").unwrap());
+        let cmo = std::fs::read_dir(root.join("source"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|s| s == "cmo3"))
+            .unwrap();
+        let name = cmo.file_stem().unwrap().to_string_lossy().into_owned();
+        let reference = root.join("original").join(format!("{name}.model3.json"));
+        let ctx = egui::Context::default();
+        let mut s = Session::load(&ctx, &cmo).unwrap();
+        let opt = Options {
+            name,
+            version: ayatsuri_import::ExportVersion::V5_00,
+            physics: true,
+            expressions: true,
+            motions: false,
+            texture_size: None,
+        };
+        s.change_mesh_id(0, "ReopenProbeMesh").unwrap();
+        let prepare = |s: &Session| {
+            prepare_with_reference(s, &root.join("test-empty"), &opt, Some(&reference)).unwrap()
+        };
+        let before = prepare(&s);
+        let folder = std::env::temp_dir().join(format!("ay-export-aom-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("check.aom");
+        s.save_aom(&path).unwrap();
+        let back = Session::load(&ctx, &path).unwrap();
+        assert_eq!(s.mesh_id_changes(), back.mesh_id_changes());
+        assert!(back.cmo3_cache.get().is_none());
+        assert!(before == prepare(&back));
+        assert!(back.cmo3_cache.get().is_some());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

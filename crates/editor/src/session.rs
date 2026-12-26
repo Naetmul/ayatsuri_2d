@@ -959,6 +959,18 @@ impl Session {
         Ok(bytes)
     }
 
+    pub(crate) fn restore_reference_cache(&self) -> Result<(), String> {
+        if self.cmo3_cache.get().is_none()
+            && let Some((path, ..)) = &self.cmo3_source
+        {
+            let bytes = self.verified_cmo3()?;
+            let mut out = ayatsuri_import::from_cmo3(&bytes, &file_stem(path))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            self.cmo3_cache.get_or_init(|| Cmo3Cache::take(&mut out));
+        }
+        Ok(())
+    }
+
     /// A Cubism Editor project becomes a model with everything the project
     /// had: art, meshes, parts, deformers, parameters in their folders,
     /// keyforms, physics and clipping. It starts unsaved, as a paint

@@ -109,6 +109,24 @@ mod tests {
     }
 
     #[test]
+    fn aom_can_open_without_the_source_but_cannot_trust_a_replacement() {
+        let dir = std::env::temp_dir().join(format!("ay-source-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.cmo3");
+        let project = dir.join("model.aom");
+        let mut s = blank();
+        s.cmo3_source = Some((path.clone(), 3, ayatsuri_import::cmo3_hash(b"old")));
+        s.save_aom(&project).unwrap();
+        let back = Session::load(&egui::Context::default(), &project).unwrap();
+        assert!(back.cmo3_cache.get().is_none());
+        assert!(back.restore_reference_cache().is_err());
+        fs::write(path, b"new").unwrap();
+        assert!(back.restore_reference_cache().unwrap_err().contains("changed after import"));
+        assert!(back.cmo3_cache.get().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn missing_or_replaced_source_cannot_trigger_a_silent_rebuild() {
         let mut s = blank();
         let dir = std::env::temp_dir().join(format!("ayatsuri-cmo3-{}", std::process::id()));
