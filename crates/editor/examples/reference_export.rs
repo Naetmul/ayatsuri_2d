@@ -53,10 +53,15 @@ fn rig(m: &Model) -> Value {
 
 // Compare evaluated rest poses independently of editable (unrigged)
 // artwork. Use the same Ayatsuri engine for each side of this check.
-fn rest(model: &Model) -> std::collections::HashMap<String, Vec<f32>> {
+fn rest(model: &Model) -> Result<std::collections::HashMap<String, Vec<f32>>, &'static str> {
     let mut p = ayatsuri_core::Puppet::new(model.clone());
     p.update();
-    p.drawables().map(|d| (model.art_meshes[d.mesh].id.clone(), d.positions.to_vec())).collect()
+    p.drawables()
+        .map(|d| {
+            let mesh = model.art_meshes.get(d.mesh).ok_or("Invalid drawable index")?;
+            Ok((mesh.id.clone(), d.positions.to_vec()))
+        })
+        .collect()
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -94,9 +99,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let warnings = export_warnings(s.puppet.model(), opt.version);
     let mut info = rig(s.puppet.model());
-    info["warnings"] = json!(warnings);
-    info["meshNames"] = json!(s.mesh_names);
-    info["deformerNames"] = json!(s.deformer_names);
+    let fields = info.as_object_mut().ok_or("Invalid rig report")?;
+    fields.insert("warnings".into(), json!(warnings));
+    fields.insert("meshNames".into(), json!(s.mesh_names));
+    fields.insert("deformerNames".into(), json!(s.deformer_names));
     fs::write(reports.join("imported-rig.json"), serde_json::to_vec_pretty(&info)?)?;
     let reference = root.join("original").join(format!("{base}.model3.json"));
     let files =
@@ -105,24 +111,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for path in files {
         println!("{}", path.display());
     }
-    let editable = rest(s.puppet.model());
+    let editable = rest(s.puppet.model())?;
     drop(s);
     for side in ["original", "exported"] {
         let folder = if side == "original" { "original" } else { dest };
         let data = fs::read(root.join(folder).join(format!("{base}.moc3")))?;
         let parsed = from_moc3(&data)?;
         if side == "original" {
-            let reference = rest(&parsed);
+            let reference = rest(&parsed)?;
             let mut deltas = vec![];
             for (name, want) in &reference {
                 let Some(got) = editable.get(name) else { continue };
                 if got.len() != want.len() {
                     return Err("Vertex count changed".into());
                 }
-                let max = got
-                    .chunks_exact(2)
-                    .zip(want.chunks_exact(2))
-                    .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) * parsed.canvas.pixels_per_unit)
+                let (a, rest) = got.as_chunks::<2>();
+                if !rest.is_empty() {
+                    return Err("Incomplete vertex coordinate pair".into());
+                }
+                let max = a
+                    .iter()
+                    .zip(want.as_chunks::<2>().0)
+                    .map(|([ax, ay], [bx, by])| {
+                        (ax - bx).hypot(ay - by) * parsed.canvas.pixels_per_unit
+                    })
                     .fold(0f32, f32::max);
                 deltas.push((max, name));
             }

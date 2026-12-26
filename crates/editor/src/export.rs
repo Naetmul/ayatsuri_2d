@@ -555,7 +555,7 @@ mod tests {
         let back = ayatsuri_import::from_moc3(raw).unwrap();
         let after = back.art_meshes.iter().find(|m| m.id == id).unwrap();
         assert!((after.positions[0] - changed).abs() < 1e-6);
-        assert!(s.puppet.model().art_meshes[index].binding.curves.len() > 0);
+        assert!(!s.puppet.model().art_meshes[index].binding.curves.is_empty());
     }
 
     #[test]
