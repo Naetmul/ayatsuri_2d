@@ -43,6 +43,7 @@ mod stroke_tool;
 mod temp_deform;
 mod tool_details;
 mod viewport;
+mod visibility;
 mod weight_limits;
 // `EditorUi`'s methods live in the modules named for what they do (frame,
 // viewport, keys, the palettes...); the struct and its state stay here.
@@ -5600,6 +5601,100 @@ mod mesh_delete_tests {
         let mut ed = EditorUi::new();
         ed.session = Some(s);
         ed
+    }
+
+    #[test]
+    fn visibility_parent_preserves_deformer_selection_and_locks_through_history() {
+        use ayatsuri_core::edit;
+        let mut ed = editor();
+        let s = ed.session.as_mut().unwrap();
+        s.mesh_shown.fill(true);
+        s.edit(|m| {
+            edit::create_parameter(m, "Fade".into(), 0., 0., 1.).unwrap();
+            let p = edit::create_parameter(m, "Shape".into(), 0., 0., 1.).unwrap();
+            m.parameters[p].blend_shape = true;
+            let d = edit::create_rotation_deformer(m, &[0], None, "Spin".into()).unwrap();
+            m.deformers[d].blend_shapes.push(ayatsuri_format::model::BlendShape {
+                parameter: p as u32,
+                keys: vec![1.],
+                opacities: vec![0.9],
+                ..Default::default()
+            });
+            edit::create_rotation_deformer(m, &[1], None, "Other".into()).unwrap();
+            true
+        });
+        let depth = s.undo_depth();
+        ed.selected = Some(Sel::Deformer(0));
+        ed.def_pick = vec![0];
+        ed.def_locked.insert(1);
+        ed.def_collapsed.insert(1);
+        ed.rot_handle.insert(0, 3.);
+        ed.run_param_cmd(param_menu::ParamCmd::Visibility(0));
+        let dialog = ed.pmenu.visibility.take().unwrap();
+        let check = |ui: &EditorUi, i| {
+            assert_eq!(ui.selected, Some(Sel::Deformer(i)));
+            assert_eq!(ui.def_pick, [i]);
+            assert!(ui.def_locked.contains(&(i + 1)));
+            assert!(ui.def_collapsed.contains(&(i + 1)));
+            assert_eq!(ui.rot_handle.get(&i), Some(&3.));
+            let s = ui.session.as_ref().unwrap();
+            assert_eq!(s.puppet.model().deformers[i].id, "Spin");
+            assert_eq!(s.puppet.model().deformers[i + 1].id, "Other");
+        };
+        assert!(ed.apply_visibility(&dialog));
+        check(&ed, 1);
+        assert_eq!(ed.session.as_ref().unwrap().undo_depth(), depth + 1);
+        ed.undo_any();
+        check(&ed, 0);
+        ed.redo_any();
+        check(&ed, 1);
+    }
+
+    #[test]
+    fn visibility_dialog_previews_and_applies_one_reversible_edit() {
+        use ayatsuri_core::visibility::{Options, mask_source};
+        let mut ed = editor();
+        let s = ed.session.as_mut().unwrap();
+        s.mesh_shown.fill(true);
+        s.edit(|m| {
+            ayatsuri_core::edit::create_parameter(m, "Fade".into(), 0., 0., 1.).unwrap();
+            let a = &mut m.art_meshes[0];
+            a.masks = vec![1, 2];
+            a.flags = ayatsuri_format::model::flags::BLEND_ADDITIVE;
+            true
+        });
+        let depth = s.undo_depth();
+        ed.selected = Some(Sel::Mesh(2));
+        ed.mesh_locked.insert(1);
+        ed.run_param_cmd(param_menu::ParamCmd::Visibility(0));
+        ed.pmenu.visibility.as_mut().unwrap().options =
+            Options { show_at_max: false, collapse_from: Some(0.8), fade_additive: true };
+        let ctx = egui::Context::default();
+        let frame = ctx.run_ui(Default::default(), |ui| ed.param_menu_windows(ui));
+        assert!(!frame.shapes.is_empty());
+        let dialog = ed.pmenu.visibility.take().unwrap();
+        ed.mesh_locked.insert(0);
+        assert!(!ed.apply_visibility(&dialog));
+        ed.mesh_locked.remove(&0);
+        assert_eq!(ed.session.as_ref().unwrap().undo_depth(), depth);
+        assert!(ed.apply_visibility(&dialog));
+        let s = ed.session.as_ref().unwrap();
+        assert_eq!(s.undo_depth(), depth + 1);
+        assert_eq!(mask_source(s.puppet.model(), 0), Some(1));
+        assert_eq!(s.puppet.model().art_meshes[3].opacities.len(), 3);
+        assert_eq!(ed.selected, Some(Sel::Mesh(3)));
+        assert_eq!(ed.mesh_locked.iter().copied().collect::<Vec<_>>(), [2]);
+        let new_names = names(&ed);
+        assert_eq!(&new_names[1..], ["A", "B", "C"]);
+        ed.undo_any();
+        assert_eq!(ed.selected, Some(Sel::Mesh(2)));
+        assert!(ed.mesh_locked.contains(&1));
+        assert_eq!(names(&ed), ["A", "B", "C"]);
+        ed.redo_any();
+        assert_eq!(names(&ed), new_names);
+        assert_eq!(ed.selected, Some(Sel::Mesh(3)));
+        assert!(ed.mesh_locked.contains(&2));
+        assert!(!ed.apply_visibility(&dialog));
     }
 
     #[test]

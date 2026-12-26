@@ -416,6 +416,49 @@ impl EditorUi {
             || self.session.as_ref().is_some_and(|s| s.can_redo())
     }
 
+    /// A blend-shape fade can insert an opacity parent before a deformer.
+    /// Keep selections, handles and locks attached to the same IDs.
+    pub(super) fn follow_deformer_ids(&mut self, ids: &[String]) {
+        let Some(s) = &self.session else { return };
+        let defs = &s.puppet.model().deformers;
+        if ids.len() == defs.len() {
+            return;
+        }
+        let by_id: std::collections::HashMap<_, _> =
+            defs.iter().enumerate().map(|(i, d)| (&d.id, i)).collect();
+        let remap = |i: usize| by_id.get(ids.get(i)?).copied();
+        if let Some(Sel::Deformer(d)) = self.selected {
+            self.selected = remap(d).map(Sel::Deformer);
+        }
+        self.def_pick = self.def_pick.iter().copied().filter_map(remap).collect();
+        self.def_locked = self.def_locked.iter().copied().filter_map(remap).collect();
+        self.def_collapsed = self.def_collapsed.iter().copied().filter_map(remap).collect();
+        self.def_anchor = self.def_anchor.and_then(remap);
+        if let Some((true, i)) = self.def_row_anchor {
+            self.def_row_anchor = remap(i).map(|j| (true, j));
+        }
+        self.rot_handle =
+            self.rot_handle.drain().filter_map(|(i, length)| Some((remap(i)?, length))).collect();
+    }
+
+    /// Splits and new opacity parents can insert rows in the middle of a palette.
+    fn model_history(&mut self, step: fn(&mut Session)) {
+        let Some(s) = &mut self.session else { return };
+        let ids: Vec<_> = s.puppet.model().art_meshes.iter().map(|a| a.id.clone()).collect();
+        let defs: Vec<_> = s.puppet.model().deformers.iter().map(|d| d.id.clone()).collect();
+        step(s);
+        let meshes = &s.puppet.model().art_meshes;
+        if ids.len() != meshes.len() {
+            let positions: std::collections::HashMap<_, _> =
+                meshes.iter().enumerate().map(|(i, a)| (&a.id, i)).collect();
+            let moved: Vec<_> = ids.iter().map(|id| positions.get(id).copied()).collect();
+            let remap = |i: usize| moved.get(i).copied().flatten();
+            self.remap_mesh_state(&remap);
+            self.mesh_locked = self.mesh_locked.iter().copied().filter_map(remap).collect();
+        }
+        self.follow_deformer_ids(&defs);
+    }
+
     /// The Timeline's key edits come back first, the model's own history
     /// behind them.
     pub(super) fn undo_any(&mut self) {
@@ -424,7 +467,7 @@ impl EditorUi {
             if here && self.timeline.undo(s) {
                 self.anim_applied = f32::NAN;
             } else {
-                s.undo();
+                self.model_history(Session::undo);
             }
         }
     }
@@ -435,7 +478,7 @@ impl EditorUi {
             if here && self.timeline.redo(s) {
                 self.anim_applied = f32::NAN;
             } else {
-                s.redo();
+                self.model_history(Session::redo);
             }
         }
     }

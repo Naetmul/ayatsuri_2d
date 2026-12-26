@@ -45,6 +45,7 @@ pub(super) enum ParamCmd {
     Mirror(usize),
     /// Extended Interpolation for a parameter on the selected objects.
     Curve(usize),
+    Visibility(usize),
     /// A colour for one key (None clears it).
     KeyColor(usize, f32, Option<[u8; 3]>),
     /// The colour window for a label colour.
@@ -200,6 +201,7 @@ pub(super) struct ParamMenuState {
     mirror: Option<Mirror>,
     pub(super) flip: Option<FlipDlg>,
     curve: Option<CurveDlg>,
+    pub(super) visibility: Option<super::visibility::VisibilityDialog>,
     /// The colour window: whose colour, and the colour now.
     custom: Option<(ColorTarget, [u8; 3])>,
     /// The Batch Reflect window: a tick per parameter.
@@ -256,6 +258,7 @@ pub(super) fn name_menu(
     item(ui, true, crate::i18n::tr("Select"), ParamCmd::Select(pi), &mut out);
     ui.separator();
     item(ui, true, crate::i18n::tr("Edit Parameter…"), ParamCmd::Edit(pi), &mut out);
+    item(ui, true, crate::i18n::tr("Visibility Keys…"), ParamCmd::Visibility(pi), &mut out);
     item(ui, true, crate::i18n::tr("Create Parameter…"), ParamCmd::Create(None), &mut out);
     item(ui, true, crate::i18n::tr("Replicate parameters"), ParamCmd::Replicate(pi), &mut out);
     item(ui, true, crate::i18n::tr("Create folder"), ParamCmd::CreateFolder, &mut out);
@@ -368,6 +371,7 @@ pub(super) fn slider_menu(
     ui.separator();
     item(ui, can_edit, crate::i18n::tr("Motion Mirroring…"), ParamCmd::Mirror(pi), &mut out);
     item(ui, can_edit, crate::i18n::tr("Extended Interpolation…"), ParamCmd::Curve(pi), &mut out);
+    item(ui, can_edit, crate::i18n::tr("Visibility Keys…"), ParamCmd::Visibility(pi), &mut out);
     out
 }
 
@@ -730,6 +734,7 @@ impl EditorUi {
                     self.session.as_ref().is_some_and(|s| up_and_down(s.puppet.model(), pi));
                 self.pmenu.mirror = Some(Mirror { param: pi, horizontal: !vertical, vertical });
             }
+            ParamCmd::Visibility(pi) => self.open_visibility(pi),
             ParamCmd::Curve(pi) => {
                 // start from what the first selected object has
                 use ayatsuri_format::model::CurveKind;
@@ -1072,6 +1077,7 @@ impl EditorUi {
     /// Rename, Adjust and Change, drawn each frame while open.
     pub(super) fn param_menu_windows(&mut self, ui: &mut Ui) {
         self.weight_limits_window(ui);
+        self.visibility_window(ui);
         let ctx = ui.ctx().clone();
         if let Some((gi, name)) = &mut self.pmenu.rename {
             let mut open = true;

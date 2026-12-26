@@ -354,6 +354,16 @@ impl EditorUi {
             {
                 self.delete_parameter(pi);
             }
+            if ui
+                .add_enabled(
+                    self.sel_param.is_some() && !self.param_targets().is_empty(),
+                    egui::Button::new(crate::i18n::tr("Visibility Keys…")),
+                )
+                .clicked()
+                && let Some(pi) = self.sel_param
+            {
+                self.open_visibility(pi);
+            }
         });
         ui.add_space(8.0);
 

@@ -108,6 +108,23 @@
   and the blend shapes on art meshes, warp and rotation deformers, now go
   out and come back in.
 
+## 0.6.8 (unreleased fork preview)
+### Added
+- **Visibility Keys.** Select warps, rotations or art meshes and choose
+  Visibility Keys in the Parameter palette. Choose which end hides the
+  selection. Each key keeps its own opacity at the visible end. Warps and
+  meshes can also shrink to a point at the hidden end. The preview shows
+  any adjustment needed to keep the last full-size key distinct at the
+  parameter's precision. Targets with opacity blend shapes get a separate
+  opacity deformer so the entire result fades out. For additive lights
+  clipped to several objects, an optional crossfade keeps the light on
+  the objects that stay visible. One undo takes back the whole operation.
+- **Save a project copy with the new axis.** The cmo3 exporter preserves
+  the existing keyforms and extended interpolation samples when adding a
+  linear axis to an imported object, including when the parameter range
+  changes in the same edit. Export to a fresh file with the
+  rebuild option off.
+
 ## 0.6.6 (2026-12-21)
 ### Added
 - **New IK, Spine style.** Pick the bones of one chain (any order) and
