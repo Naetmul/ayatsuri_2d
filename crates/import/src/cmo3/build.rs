@@ -18,6 +18,7 @@ use super::extract::{self, Extract, Form};
 mod samples;
 use crate::ImportError;
 use crate::layers::{self, Document, Imported, Layer};
+pub(super) use samples::Growth;
 pub use samples::SavedCurves;
 
 fn err(msg: impl Into<String>) -> ImportError {
@@ -522,7 +523,7 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
             && let Some(target) = model.deformers.last()
         {
             saved_curves.remember_warp(
-                model.deformers.len() - 1,
+                parent.and_then(|i| model.deformers.get(i as usize)).map(|d| d.id.clone()),
                 target,
                 sample,
                 &param_ids,
@@ -626,7 +627,9 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         am.parent_deformer = parent;
         am.id = m.id.clone();
         if let Some(sample) = &m.samples {
-            saved_curves.remember_mesh(k, am, sample, &param_ids, |p| convert(space, p));
+            let parent_id =
+                parent.and_then(|i| model.deformers.get(i as usize)).map(|d| d.id.clone());
+            saved_curves.remember_mesh(parent_id, am, sample, &param_ids, |p| convert(space, p));
         }
         if matches!(space, Space::Rotation | Space::RotationInWarp) {
             saved_curves.remember_pixels(&m.id, &m.forms, &slots, m.samples.as_ref(), &param_ids);

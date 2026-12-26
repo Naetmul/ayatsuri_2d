@@ -10,10 +10,16 @@
 //!
 //! What can be changed this way is values: keyform shapes, opacities, draw
 //! orders, colours, rotation keys, parameter ranges and names. New parameters
-//! may follow the existing ones in the root or an existing folder. Other
-//! structural edits are reported to the caller before it writes any file.
+//! may follow the existing ones in the root or an existing folder. Appended
+//! linear axes, opacity parents and complementary mask copies are accepted only
+//! when a replay matches every channel. Other structural edits are reported
+//! to the caller before it writes any file.
 
+mod axes;
+mod duplicate;
+mod expand;
 mod parameters;
+mod parent;
 
 use std::collections::{HashMap, HashSet};
 
@@ -377,7 +383,11 @@ pub fn to_cmo3_onto(
     source: &[u8],
 ) -> Result<Patched, ImportError> {
     let rebuild = |why: String| Ok(Patched::Rebuild(why));
-    let base = from_cmo3(source, x.name)?;
+    let mut base = from_cmo3(source, x.name)?;
+    let edits = match expand::Edits::project(&mut base, x) {
+        Ok(edits) => edits,
+        Err(why) => return rebuild(why),
+    };
     let (now, was) = (x.model, &base.imported.model);
 
     // 1. Existing indices must still name the same objects. The parameter
@@ -494,12 +504,27 @@ pub fn to_cmo3_onto(
         return rebuild("the project needs Cubism 5.3".into());
     }
     let added = now.parameters.len() - old_count;
-    if added == 0 && params.is_empty() && changed.is_empty() && renames.is_empty() {
+    if edits.len() == 0
+        && added == 0
+        && params.is_empty()
+        && changed.is_empty()
+        && renames.is_empty()
+    {
         return Ok(Patched::Done { bytes: source.to_vec(), changed: 0 });
     }
     let Some(root) = project.graph.root.clone() else {
         return rebuild("the project has no model".into());
     };
+    if added > 0
+        && let Err(why) = parameters::append(&project, x, old_count, cmo3_hash(source))
+    {
+        return rebuild(why);
+    }
+    if edits.len() > 0
+        && let Err(why) = axes::apply(&project, &root, &edits, now, cmo3_hash(source))
+    {
+        return rebuild(why);
+    }
     let onto = index(&root);
     let find = |ix: &Index, tag: &str, id: &str| -> Option<ObjRef> {
         ix.by_id.get(&(tag.to_string(), id.to_string())).cloned().flatten()
@@ -602,12 +627,10 @@ pub fn to_cmo3_onto(
             return rebuild(format!("{id} has no name to change"));
         }
     }
-    if added > 0
-        && let Err(why) = parameters::append(&project, x, old_count, cmo3_hash(source))
-    {
-        return rebuild(why);
-    }
     project.graph.root = Some(root);
     let bytes = project.write().map_err(|e| ImportError::Export(e.to_string()))?;
-    Ok(Patched::Done { bytes, changed: changed.len() + params.len() + renames.len() + added })
+    Ok(Patched::Done {
+        bytes,
+        changed: changed.len() + params.len() + renames.len() + added + edits.len(),
+    })
 }

@@ -2,7 +2,9 @@
 //! runtime export cache only. Discard a cache hit as soon as any of the
 //! channels it would replace has changed, including a curve setting.
 use super::{binding_of, colors_of, extract::Sampled};
-use ayatsuri_format::model::{ArtMesh, Binding, Deformer, DeformerKind, Model};
+use ayatsuri_core::visibility::{self, Layer};
+use ayatsuri_format::model::{ArtMesh, Binding, BindingAxis, Deformer, DeformerKind, Model};
+use std::collections::HashMap;
 
 #[derive(Clone, PartialEq)]
 struct Grid {
@@ -76,10 +78,107 @@ impl Grid {
     }
 }
 
+/// Only recognise an appended slow axis that can be replayed exactly.
+/// Replacing a curve, moving a vertex or editing an intermediate opacity
+/// independently must invalidate the old sample table.
+#[derive(Clone)]
+pub(in crate::cmo3) struct Growth {
+    pub axis: BindingAxis,
+    pub layer: Layer,
+}
+
+impl Grid {
+    fn with_axis(&self, growth: &Growth) -> Option<Self> {
+        let n = growth.axis.keys.len();
+        let count = self.opacity.len().checked_mul(n)?;
+        if n == 0
+            || count == 0
+            || count > 65536
+            || self.positions.len().checked_mul(n)? > 64 * 1024 * 1024
+        {
+            return None;
+        }
+        let mut g = Grid {
+            binding: self.binding.clone(),
+            opacity: self.opacity.repeat(n),
+            positions: self.positions.repeat(n),
+            orders: self.orders.repeat(n),
+            multiply: self.multiply.repeat(n),
+            screen: self.screen.repeat(n),
+        };
+        g.binding.axes.push(growth.axis.clone());
+        visibility::apply_layer(&mut g.opacity, Some(&mut g.positions), &growth.axis, growth.layer);
+        Some(g)
+    }
+
+    fn growth(&self, after: &Self) -> Option<Growth> {
+        let (axis, old) = after.binding.axes.split_last()?;
+        if old != self.binding.axes
+            || self.binding.curves != after.binding.curves
+            || old.iter().any(|a| a.parameter == axis.parameter)
+            || axis.keys.is_empty()
+            || axis.keys.iter().any(|k| !k.is_finite())
+            || axis.keys.iter().zip(axis.keys.iter().skip(1)).any(|(a, b)| a >= b)
+            || self.opacity.len().checked_mul(axis.keys.len())? != after.opacity.len()
+            || self.positions.len().checked_mul(axis.keys.len())? != after.positions.len()
+        {
+            return None;
+        }
+        let mut growth = Growth { axis: axis.clone(), layer: Layer::Copy };
+        if self.with_axis(&growth)?.eq(after) {
+            return Some(growth);
+        }
+        for show_at_max in [false, true] {
+            for collapse in [false, true] {
+                if axis.keys.len() < (if collapse { 3 } else { 2 }) {
+                    continue;
+                }
+                growth.layer = Layer::Fade { show_at_max, collapse };
+                if self.with_axis(&growth)?.eq(after) {
+                    return Some(growth);
+                }
+            }
+        }
+        None
+    }
+
+    fn deformer(d: &Deformer) -> Option<Self> {
+        match &d.kind {
+            DeformerKind::Rotation(r) => Some(Self {
+                binding: d.binding.clone(),
+                positions: vec![],
+                opacity: r.opacities.clone(),
+                orders: vec![],
+                multiply: d.multiply.clone(),
+                screen: d.screen.clone(),
+            }),
+            _ => Self::warp(d),
+        }
+    }
+}
+
+impl Growth {
+    pub(in crate::cmo3) fn deformer(before: &Deformer, after: &Deformer) -> Option<Self> {
+        Grid::deformer(before)?.growth(&Grid::deformer(after)?)
+    }
+    pub(in crate::cmo3) fn mesh(before: &ArtMesh, after: &ArtMesh) -> Option<Self> {
+        Grid::mesh(before).growth(&Grid::mesh(after))
+    }
+}
+
+impl Entry {
+    fn for_export(&self, edited: &Grid) -> Option<Grid> {
+        if edited == &self.original {
+            Some(self.runtime.clone())
+        } else {
+            self.runtime.with_axis(&self.original.growth(edited)?)
+        }
+    }
+}
+
 struct Entry {
-    index: usize,
     id: String,
-    parent: Option<u32>,
+    parent: Option<String>,
     original: Grid,
     runtime: Grid,
 }
@@ -135,7 +234,7 @@ impl SavedCurves {
     /// Change units on a whole rotation and all its direct children or
     /// leave the entire subtree in the editor's coherent units. Never
     /// substitute cached values for an edited point, bone or nested rig.
-    fn pixel_offsets(&self, model: &mut Model) -> usize {
+    fn pixel_offsets(&self, model: &mut Model, aliases: &HashMap<String, String>) -> usize {
         if self.pixels.is_empty() {
             return 0;
         }
@@ -143,10 +242,32 @@ impl SavedCurves {
         if !(ppu.is_finite() && ppu > 0.) {
             return 0;
         }
-        let unchanged = |id: &str, values: &[f32]| {
-            self.pixels.get(id).is_some_and(|px| {
-                px.len() == values.len() && px.iter().zip(values).all(|(&p, &v)| p / ppu == v)
-            })
+        // A new axis can repeat the original points, or pin a whole form
+        // to its first point. Verify every value in editor units first.
+        let offsets = |id: &str, values: &[f32], forms: usize| -> Option<Vec<f32>> {
+            let px = self.pixels.get(aliases.get(id).map_or(id, String::as_str))?;
+            let width = values.len().checked_div(forms)?;
+            if width == 0
+                || px.is_empty()
+                || !values.len().is_multiple_of(px.len())
+                || !px.len().is_multiple_of(width)
+            {
+                return None;
+            }
+            let mut out = px.repeat(values.len() / px.len());
+            for (raw, pts) in out.chunks_exact_mut(width).zip(values.chunks_exact(width)) {
+                let same = |raw: &[f32]| raw.iter().zip(pts).all(|(&p, &v)| p / ppu == v);
+                if !same(raw) {
+                    if values.len() == px.len() {
+                        return None;
+                    }
+                    visibility::pin(raw);
+                    if !same(raw) {
+                        return None;
+                    }
+                }
+            }
+            Some(out)
         };
         let mut count = 0;
         for i in 0..model.deformers.len() {
@@ -178,19 +299,36 @@ impl SavedCurves {
             if warps.is_empty() && meshes.is_empty() {
                 continue;
             }
-            if !warps.iter().all(|&n| {
-                model.deformers.get(n).is_some_and(|w| {
-                    w.binding.curves.is_empty() && w.blend_shapes.is_empty()
-                        && matches!(&w.kind, DeformerKind::Warp(data) if unchanged(&w.id, &data.positions))
+            let Some(warp_points) = warps
+                .iter()
+                .map(|&n| {
+                    let w = model.deformers.get(n)?;
+                    let DeformerKind::Warp(data) = &w.kind else { return None };
+                    if !w.binding.curves.is_empty() || !w.blend_shapes.is_empty() {
+                        return None;
+                    }
+                    offsets(&w.id, &data.positions, data.opacities.len())
                 })
-            }) || !meshes.iter().all(|&n| {
-                model.art_meshes.get(n).is_some_and(|m| {
-                    m.binding.curves.is_empty() && m.blend_shapes.is_empty()
-                        && m.skin.is_none() && unchanged(&m.id, &m.positions)
-                })
-            }) {
+                .collect::<Option<Vec<_>>>()
+            else {
                 continue;
-            }
+            };
+            let Some(mesh_points) = meshes
+                .iter()
+                .map(|&n| {
+                    let m = model.art_meshes.get(n)?;
+                    if !m.binding.curves.is_empty()
+                        || !m.blend_shapes.is_empty()
+                        || m.skin.is_some()
+                    {
+                        return None;
+                    }
+                    offsets(&m.id, &m.positions, m.opacities.len())
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             let Some(DeformerKind::Rotation(r)) = model.deformers.get_mut(i).map(|d| &mut d.kind)
             else {
                 continue;
@@ -198,19 +336,16 @@ impl SavedCurves {
             for scale in &mut r.scales {
                 *scale *= ppu.recip();
             }
-            for n in warps {
+            for (n, points) in warps.into_iter().zip(warp_points) {
                 if let Some(w) = model.deformers.get_mut(n)
                     && let DeformerKind::Warp(data) = &mut w.kind
-                    && let Some(points) = self.pixels.get(&w.id)
                 {
-                    data.positions.clone_from(points);
+                    data.positions = points;
                 }
             }
-            for n in meshes {
-                if let Some(m) = model.art_meshes.get_mut(n)
-                    && let Some(points) = self.pixels.get(&m.id)
-                {
-                    m.positions.clone_from(points);
+            for (n, points) in meshes.into_iter().zip(mesh_points) {
+                if let Some(m) = model.art_meshes.get_mut(n) {
+                    m.positions = points;
                 }
             }
             count += 1;
@@ -219,7 +354,7 @@ impl SavedCurves {
     }
     pub(super) fn remember_warp(
         &mut self,
-        index: usize,
+        parent: Option<String>,
         d: &Deformer,
         sample: &Sampled,
         params: &[String],
@@ -228,18 +363,12 @@ impl SavedCurves {
         let Some(original) = Grid::warp(d) else { return };
         let per = original.positions.len() / original.opacity.len().max(1);
         if let Some(runtime) = Grid::expanded(sample, params, per, false, convert) {
-            self.warps.push(Entry {
-                index,
-                id: d.id.clone(),
-                parent: d.parent_deformer,
-                original,
-                runtime,
-            });
+            self.warps.push(Entry { id: d.id.clone(), parent, original, runtime });
         }
     }
     pub(super) fn remember_mesh(
         &mut self,
-        index: usize,
+        parent: Option<String>,
         m: &ArtMesh,
         sample: &Sampled,
         params: &[String],
@@ -247,51 +376,79 @@ impl SavedCurves {
     ) {
         let per = m.vertex_count as usize * 2;
         if let Some(runtime) = Grid::expanded(sample, params, per, true, convert) {
-            self.meshes.push(Entry {
-                index,
-                id: m.id.clone(),
-                parent: m.parent_deformer,
-                original: Grid::mesh(m),
-                runtime,
-            });
+            self.meshes.push(Entry { id: m.id.clone(), parent, original: Grid::mesh(m), runtime });
         }
     }
     /// Fill a throwaway export copy only. Edited targets go through the
     /// standard curve evaluator in to_moc3, independently of their siblings.
     pub fn apply(&self, model: &mut Model) -> usize {
         let mut count = 0;
-        for e in &self.warps {
-            let Some(d) = model.deformers.get_mut(e.index) else { continue };
-            if d.id != e.id
-                || d.parent_deformer != e.parent
-                || Grid::warp(d).as_ref() != Some(&e.original)
-            {
+        // A mask split inserts a mesh before the original and shifts all
+        // later indices. Confirm the pair before either grid goes dense.
+        let aliases: HashMap<_, _> = model
+            .art_meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let partner = visibility::mask_source(model, i)?;
+                Some((m.id.clone(), model.art_meshes.get(partner)?.id.clone()))
+            })
+            .collect();
+        // New parents can move old deformer indices. Resolve by stable ID
+        // and allow only an identity transform between the original pair.
+        let parents: Vec<_> = model
+            .deformers
+            .iter()
+            .map(|d| {
+                let indirect = visibility::is_opacity_parent(model, d).then(|| {
+                    d.parent_deformer
+                        .and_then(|i| model.deformers.get(i as usize))
+                        .map(|p| p.id.clone())
+                });
+                (d.id.clone(), indirect)
+            })
+            .collect();
+        let matches_parent = |entry: &Entry, parent: Option<u32>| {
+            let Some(i) = parent else { return entry.parent.is_none() };
+            parents.get(i as usize).is_some_and(|(direct, indirect)| {
+                Some(direct) == entry.parent.as_ref() || indirect.as_ref() == Some(&entry.parent)
+            })
+        };
+        let warps: HashMap<_, _> = self.warps.iter().map(|e| (&e.id, e)).collect();
+        for d in &mut model.deformers {
+            let Some(e) = warps.get(&d.id) else { continue };
+            if !matches_parent(e, d.parent_deformer) {
                 continue;
             }
+            let Some(r) = Grid::warp(d).and_then(|g| e.for_export(&g)) else { continue };
             let DeformerKind::Warp(w) = &mut d.kind else { continue };
-            let r = &e.runtime;
-            d.binding.clone_from(&r.binding);
-            w.positions.clone_from(&r.positions);
-            w.opacities.clone_from(&r.opacity);
-            d.multiply.clone_from(&r.multiply);
-            d.screen.clone_from(&r.screen);
+            d.binding = r.binding;
+            w.positions = r.positions;
+            w.opacities = r.opacity;
+            d.multiply = r.multiply;
+            d.screen = r.screen;
             count += 1;
         }
-        for e in &self.meshes {
-            let Some(m) = model.art_meshes.get_mut(e.index) else { continue };
-            if m.id != e.id || m.parent_deformer != e.parent || Grid::mesh(m) != e.original {
+        let by_id: HashMap<_, _> = self.meshes.iter().map(|e| (&e.id, e)).collect();
+        for m in &mut model.art_meshes {
+            let Some(e) =
+                by_id.get(&m.id).or_else(|| aliases.get(&m.id).and_then(|id| by_id.get(id)))
+            else {
+                continue;
+            };
+            if !matches_parent(e, m.parent_deformer) {
                 continue;
             }
-            let r = &e.runtime;
-            m.binding.clone_from(&r.binding);
-            m.positions.clone_from(&r.positions);
-            m.opacities.clone_from(&r.opacity);
-            m.draw_orders.clone_from(&r.orders);
-            m.multiply.clone_from(&r.multiply);
-            m.screen.clone_from(&r.screen);
+            let Some(r) = e.for_export(&Grid::mesh(m)) else { continue };
+            m.binding = r.binding;
+            m.positions = r.positions;
+            m.opacities = r.opacity;
+            m.draw_orders = r.orders;
+            m.multiply = r.multiply;
+            m.screen = r.screen;
             count += 1;
         }
-        let rotations = self.pixel_offsets(model);
+        let rotations = self.pixel_offsets(model, &aliases);
         if rotations > 0 {
             log::info!("export: kept original pixel units under {rotations} rotations");
         }

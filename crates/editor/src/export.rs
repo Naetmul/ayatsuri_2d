@@ -249,7 +249,7 @@ pub fn prepare_with_reference(
     let mut base = s.puppet.model().clone();
     let saved = s.saved_curves.apply(&mut base);
     if saved != 0 {
-        log::info!("export: preserved sampled curves on {saved} unchanged targets");
+        log::info!("export: preserved project interpolation samples on {saved} targets");
     }
     // a mesh drawn flipped would be culled by Cubism's runtimes: it goes
     // out double-sided, as it shows in the editor

@@ -29,6 +29,8 @@ pub fn from_cmo3(bytes: &[u8], name: &str) -> Result<Cmo3, crate::ImportError> {
 
 #[cfg(test)]
 mod tests {
+    mod visibility;
+
     use super::*;
     use ayatsuri_format::model::DeformerKind;
 

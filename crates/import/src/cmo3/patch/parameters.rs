@@ -6,11 +6,11 @@ use super::{Cmo3Export, Cmo3Model, HashSet, ObjRef, Value, items_of, obj_of};
 use crate::cmo3::write::Ids;
 use cmo3::Object;
 
-fn object(parent: &ObjRef, name: &str) -> Result<ObjRef, String> {
+pub(super) fn object(parent: &ObjRef, name: &str) -> Result<ObjRef, String> {
     obj_of(parent.borrow().lookup(name)).ok_or_else(|| format!("missing project field {name}"))
 }
 
-fn push(parent: &ObjRef, name: &str, item: Value) -> Result<(), String> {
+pub(super) fn push(parent: &ObjRef, name: &str, item: Value) -> Result<(), String> {
     let mut owner = parent.borrow_mut();
     let fail = || format!("cannot append to {name}");
     let list = owner.field_mut(name).ok_or_else(fail)?;

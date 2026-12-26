@@ -1261,6 +1261,13 @@ fn project(x: &Cmo3Export, editor: Cmo3Editor) -> Result<Vec<u8>, ImportError> {
     write_project(x, model, editor)
 }
 
+/// Build a fixture with both extended interpolation and morph keys. The
+/// regular fresh-project path bakes that combination before serializing it.
+#[cfg(test)]
+pub(super) fn with_extended_morphs(x: &Cmo3Export) -> Result<Vec<u8>, ImportError> {
+    write_project(x, x.model, Cmo3Editor::Latest)
+}
+
 fn write_project(
     x: &Cmo3Export,
     model: &Model,
