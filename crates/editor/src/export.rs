@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::session::Session;
+mod reference;
 
 pub struct Options {
     pub name: String,
@@ -164,6 +165,7 @@ pub fn clear_previous(dir: &Path) -> Result<usize, String> {
 /// can run on its own thread while the editor keeps drawing.
 pub struct Job {
     files: Vec<(PathBuf, Out)>,
+    exclusive: bool,
 }
 
 enum Out {
@@ -206,7 +208,14 @@ impl Job {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            std::fs::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            if self.exclusive {
+                use std::io::Write;
+                std::fs::File::create_new(path)
+                    .and_then(|mut f| f.write_all(&bytes))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            } else {
+                std::fs::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             written.push(path.clone());
         }
         Ok(written)
@@ -221,11 +230,26 @@ pub fn export(s: &Session, dir: &Path, opt: &Options) -> Result<Vec<PathBuf>, St
 
 /// Everything an export needs from the session, as files still to write.
 pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
+    prepare_with_reference(s, dir, opt, None)
+}
+
+/// A published bundle is optional. Read it only by explicit selection and
+/// write only to a different, empty directory.
+pub fn prepare_with_reference(
+    s: &Session,
+    dir: &Path,
+    opt: &Options,
+    path: Option<&Path>,
+) -> Result<Job, String> {
     let name = safe(&opt.name);
     // inherited clips go out as hidden helper masks, on copies
     // pages no mesh draws from (kept for undo while the model is open)
     // stay behind
     let mut base = s.puppet.model().clone();
+    let saved = s.saved_curves.apply(&mut base);
+    if saved != 0 {
+        log::info!("export: preserved sampled curves on {saved} unchanged targets");
+    }
     // a mesh drawn flipped would be culled by Cubism's runtimes: it goes
     // out double-sided, as it shows in the editor
     for i in ayatsuri_core::edit::culled_meshes(&base) {
@@ -234,7 +258,16 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
         }
     }
     let (base_pngs, _) = crate::session::prune_pages(&mut base, s.texture_pngs.clone());
+    if path.is_some() && opt.texture_size.is_some() {
+        return Err("Disable texture resizing before using the published atlas".into());
+    }
+    let reference = path
+        .map(|file| reference::Reference::open(file, dir, &mut base, &base_pngs, s, opt))
+        .transpose()?;
     let expanded = crate::inherit_export::expand(&base, &base_pngs)?;
+    if expanded.is_some() && reference.is_some() {
+        return Err("Inherited clips require new pages. Use standard export.".into());
+    }
     if let Some(e) = &expanded {
         log::info!(
             "export: {} inherited clip(s) carried by {} helper mask(s)",
@@ -244,7 +277,7 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
     }
     let model = expanded.as_ref().map_or(&base, |e| &e.model);
     let pngs = expanded.as_ref().map_or(&base_pngs, |e| &e.pngs);
-    let mut job = Job { files: Vec::new() };
+    let mut job = Job { files: Vec::new(), exclusive: reference.is_some() };
 
     let moc = ayatsuri_import::to_moc3(model, opt.version).map_err(|e| e.to_string())?;
     job.add(dir.join(format!("{name}.moc3")), &moc);
@@ -253,10 +286,17 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
     let tex_dir_name = format!("{name}.textures");
     let tex_dir = dir.join(&tex_dir_name);
     let mut tex_refs = Vec::new();
-    for (i, png) in pngs.iter().enumerate() {
-        let file = format!("texture_{i:02}.png");
-        job.files.push((tex_dir.join(&file), Out::Page(png.clone(), opt.texture_size)));
-        tex_refs.push(format!("{tex_dir_name}/{file}"));
+    if let Some(reference) = &reference {
+        for (file, bytes) in &reference.textures {
+            job.add(dir.join(file), bytes);
+            tex_refs.push(file.clone());
+        }
+    } else {
+        for (i, png) in pngs.iter().enumerate() {
+            let file = format!("texture_{i:02}.png");
+            job.files.push((tex_dir.join(&file), Out::Page(png.clone(), opt.texture_size)));
+            tex_refs.push(format!("{tex_dir_name}/{file}"));
+        }
     }
 
     let mut refs = serde_json::Map::new();
@@ -267,11 +307,43 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
         && let Some(rig) = &model.physics
     {
         let file = format!("{name}.physics3.json");
-        job.add(dir.join(&file), &ayatsuri_import::to_physics3(rig));
+        if let Some(bytes) = reference.as_ref().and_then(|r| r.physics.as_ref()) {
+            job.add(dir.join(&file), bytes);
+        } else {
+            job.add(dir.join(&file), &ayatsuri_import::to_physics3(rig));
+        }
         refs.insert("Physics".into(), json!(file));
+    }
+    if let Some((file, bytes)) = reference.as_ref().and_then(|r| r.user_data.as_ref()) {
+        job.add(dir.join(file), bytes);
+        refs.insert("UserData".into(), json!(file));
     }
 
     // display info, so other editors show the names riggers gave things
+    let mut used = std::collections::HashSet::new();
+    let group_ids: Vec<String> = s
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if g.name.is_empty() {
+                return String::new();
+            }
+            if let Some((_, id)) = s.cmo3_folders.get(i).filter(|(n, _)| n == &g.name)
+                && (id.is_empty() || used.insert(id.clone()))
+            {
+                return id.clone();
+            }
+            let mut j = i;
+            loop {
+                let id = format!("ParamGroup{j}");
+                if !s.cmo3_folders.iter().any(|(_, orig)| orig == &id) && used.insert(id.clone()) {
+                    return id;
+                }
+                j += 1;
+            }
+        })
+        .collect();
     let cdi = json!({
         "Version": 3,
         "Parameters": model.parameters.iter().enumerate().map(|(i, p)| {
@@ -281,7 +353,7 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
                 .groups
                 .iter()
                 .position(|g| g.params.contains(&i) && !g.name.is_empty())
-                .map(|gi| format!("ParamGroup{gi}"))
+                .map(|gi| group_ids[gi].clone())
                 .unwrap_or_default();
             json!({
                 "Id": p.id,
@@ -289,8 +361,8 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
                 "Name": s.param_names.get(i).cloned().unwrap_or_else(|| p.id.clone()),
             })
         }).collect::<Vec<_>>(),
-        "ParameterGroups": s.groups.iter().enumerate().filter(|(_, g)| !g.name.is_empty()).map(|(gi, g)| json!({
-            "Id": format!("ParamGroup{gi}"),
+        "ParameterGroups": s.groups.iter().enumerate().filter(|(i, _)| !group_ids[*i].is_empty()).map(|(gi, g)| json!({
+            "Id": group_ids[gi],
             "GroupId": "",
             "Name": g.name,
         })).collect::<Vec<_>>(),
@@ -303,25 +375,48 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
         }).collect::<Vec<_>>(),
     });
     let cdi_file = format!("{name}.cdi3.json");
-    job.add(dir.join(&cdi_file), &ayatsuri_import::cubism_json(&cdi));
+    let display = reference
+        .as_ref()
+        .and_then(|r| r.display.as_ref())
+        .filter(|(value, _)| reference::same_display(value, &cdi));
+    if let Some((_, bytes)) = display {
+        job.add(dir.join(&cdi_file), bytes);
+    } else {
+        job.add(dir.join(&cdi_file), &ayatsuri_import::cubism_json(&cdi));
+    }
     refs.insert("DisplayInfo".into(), json!(cdi_file));
 
     // expressions go in their own folder, as published models have them, and
     // are listed before the motions in the model3.json, Cubism's order
-    if opt.expressions && !s.expressions.is_empty() {
+    if opt.expressions
+        && (!s.expressions.is_empty()
+            || reference.as_ref().is_some_and(|r| !r.expressions.is_empty()))
+    {
         let edir = dir.join("expressions");
         let mut list = Vec::new();
         let mut used: Vec<String> = Vec::new();
+        if let Some(r) = &reference {
+            for (title, file, bytes) in &r.expressions {
+                if s.expressions.iter().any(|e| e.name == *title) {
+                    continue;
+                }
+                job.add(dir.join(file), bytes);
+                if let Some(f) = file.strip_prefix("expressions/") {
+                    used.push(f.to_lowercase());
+                }
+                list.push(json!({"Name":title,"File":file}));
+            }
+        }
         for e in &s.expressions {
             // two expressions whose names clean up the same get numbered
             let base = safe(if e.name.is_empty() { "expression" } else { &e.name });
             let mut file = format!("{base}.exp3.json");
             let mut n = 2;
-            while used.contains(&file) {
+            while used.contains(&file.to_lowercase()) {
                 file = format!("{base}_{n}.exp3.json");
                 n += 1;
             }
-            used.push(file.clone());
+            used.push(file.to_lowercase());
             job.add(edir.join(&file), &ayatsuri_import::to_exp3(e));
             list.push(json!({ "Name": e.name, "File": format!("expressions/{file}") }));
         }
@@ -347,16 +442,28 @@ pub fn prepare(s: &Session, dir: &Path, opt: &Options) -> Result<Job, String> {
         refs.insert("Motions".into(), json!({ "Idle": group }));
     }
 
-    let groups: Vec<serde_json::Value> = model_groups(s)
+    let mut groups: Vec<serde_json::Value> = model_groups(s)
         .into_iter()
         .map(|(target, name, ids)| json!({ "Target": target, "Name": name, "Ids": ids }))
         .collect();
+    if s.model_groups.is_none()
+        && let Some(saved) = reference.as_ref().and_then(|r| r.groups.clone())
+    {
+        groups = saved;
+    }
     let model3 = json!({
         "Version": 3,
         "FileReferences": refs,
         "Groups": groups,
     });
-    job.add(dir.join(format!("{name}.model3.json")), &ayatsuri_import::cubism_json(&model3));
+    let manifest_file = dir.join(format!("{name}.model3.json"));
+    if let Some(r) = &reference
+        && r.manifest.0 == model3
+    {
+        job.add(manifest_file, &r.manifest.1);
+    } else {
+        job.add(manifest_file, &ayatsuri_import::cubism_json(&model3));
+    }
     Ok(job)
 }
 
@@ -393,6 +500,60 @@ mod tests {
             });
         }
         Session::create(&egui::Context::default(), "t".into(), String::new(), model).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a local comparison fixture in AYATSURI_TEST_CASE"]
+    fn reference_export_respects_a_curve_edit_and_rejects_overwrite() {
+        // No test write. Inspect the newly compiled moc while it is still
+        // in the job, before any file is created.
+        let root = PathBuf::from(std::env::var_os("AYATSURI_TEST_CASE").unwrap());
+        let cmo = std::fs::read_dir(root.join("source"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|s| s == "cmo3"))
+            .unwrap();
+        let name = cmo.file_stem().unwrap().to_string_lossy().into_owned();
+        let input = root.join("original");
+        let reference = input.join(format!("{name}.model3.json"));
+        let mut s = Session::load(&egui::Context::default(), &cmo).unwrap();
+        assert!(!s.atlas_pending());
+        let opt = Options {
+            name,
+            version: ayatsuri_import::ExportVersion::V5_00,
+            physics: true,
+            expressions: true,
+            motions: false,
+            texture_size: None,
+        };
+        let result = prepare_with_reference(&s, &input, &opt, Some(&reference));
+        assert!(matches!(result,Err(e) if e.contains("empty output directory")));
+        let (index, mesh) = s
+            .puppet
+            .model()
+            .art_meshes
+            .iter()
+            .enumerate()
+            .find(|(_, m)| !m.binding.curves.is_empty() && !m.positions.is_empty())
+            .unwrap();
+        let id = mesh.id.clone();
+        let changed = mesh.positions[0] + 0.0125;
+        s.puppet.mesh_keyform_mut(index, 0).unwrap()[0] = changed;
+        let job =
+            prepare_with_reference(&s, &root.join("test-empty"), &opt, Some(&reference)).unwrap();
+        let raw = job
+            .files
+            .iter()
+            .find_map(|(path, out)| match out {
+                Out::Bytes(data) if path.extension().is_some_and(|x| x == "moc3") => Some(data),
+                _ => None,
+            })
+            .unwrap();
+        let back = ayatsuri_import::from_moc3(raw).unwrap();
+        let after = back.art_meshes.iter().find(|m| m.id == id).unwrap();
+        assert!((after.positions[0] - changed).abs() < 1e-6);
+        assert!(s.puppet.model().art_meshes[index].binding.curves.len() > 0);
     }
 
     #[test]

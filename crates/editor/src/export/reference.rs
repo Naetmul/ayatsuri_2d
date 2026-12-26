@@ -1,0 +1,316 @@
+//! Optional runtime files from a matching published model.
+//! The reference supplies packaging and existing textures. Keyforms,
+//! positions, bindings, visibility, hierarchy and physics edits always
+//! come from the session. No published moc is ever copied into the output.
+use ayatsuri_format::model::Model;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+pub(super) struct Reference {
+    pub manifest: (Value, Vec<u8>),
+    pub textures: Vec<(String, Vec<u8>)>,
+    pub expressions: Vec<(String, String, Vec<u8>)>,
+    pub user_data: Option<(String, Vec<u8>)>,
+    pub physics: Option<Vec<u8>>,
+    pub display: Option<(Value, Vec<u8>)>,
+    pub groups: Option<Vec<Value>>,
+}
+
+fn read_file(root: &Path, rel: &str, suffix: &str) -> Result<Vec<u8>, String> {
+    if !rel.ends_with(suffix) || rel.contains([':', '\\']) {
+        return Err(format!("Unexpected reference file {rel}"));
+    }
+    let path = super::inside(root, rel).ok_or_else(|| format!("Invalid path {rel}"))?;
+    let path = path.canonicalize().map_err(|e| format!("{rel}: {e}"))?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(format!("Invalid reference {rel}"));
+    }
+    std::fs::read(&path).map_err(|e| format!("{rel}: {e}"))
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value.get(key).and_then(Value::as_str).ok_or_else(|| format!("Missing string {key}"))
+}
+
+fn parse(data: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data))
+        .map_err(|e| e.to_string())
+}
+
+fn close_physics(a: &Value, b: &Value, in_position: bool) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| {
+                    y.get(k).is_some_and(|w| {
+                        close_physics(
+                            v,
+                            w,
+                            k == "Position" || (in_position && (k == "X" || k == "Y")),
+                        )
+                    })
+                })
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| close_physics(v, w, false))
+        }
+        (Value::Number(x), Value::Number(y)) => {
+            let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else { return false };
+            let (x, y) = (x as f32, y as f32);
+            // Cubism rounds the initial positions in its JSON. Accept one
+            // unit in the last place here only, never a different parameter.
+            x.is_finite()
+                && y.is_finite()
+                && (x == y || (in_position && x.to_bits().abs_diff(y.to_bits()) == 1))
+        }
+        _ => a == b,
+    }
+}
+
+/// A different traversal order of the part tree can reorder the table.
+/// Never reuse the published file if a name, group or pairing was edited.
+pub(super) fn same_display(a: &Value, b: &Value) -> bool {
+    fn sorted(mut v: Value) -> Value {
+        if let Some(parts) = v.get_mut("Parts").and_then(Value::as_array_mut) {
+            parts.sort_by(|x, y| x["Id"].as_str().cmp(&y["Id"].as_str()));
+        }
+        v
+    }
+    sorted(a.clone()) == sorted(b.clone())
+}
+
+impl Reference {
+    pub fn open(
+        path: &Path,
+        dir: &Path,
+        model: &mut Model,
+        pngs: &[Vec<u8>],
+        session: &crate::session::Session,
+        opt: &super::Options,
+    ) -> Result<Self, String> {
+        if !path.file_name().is_some_and(|s| s.to_string_lossy().ends_with(".model3.json")) {
+            return Err("Select a reference .model3.json file".into());
+        }
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        let root = path.parent().ok_or("Missing reference directory")?;
+        let output = dir.canonicalize().map_err(|e| e.to_string())?;
+        if output.starts_with(root)
+            || output.read_dir().map_err(|e| e.to_string())?.next().is_some()
+        {
+            return Err("Choose an empty output directory outside the reference model.".into());
+        }
+        let manifest_bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let manifest = parse(&manifest_bytes)?;
+        let refs =
+            manifest.get("FileReferences").ok_or("No FileReferences in the reference model")?;
+        let raw = read_file(root, text(refs, "Moc")?, ".moc3")?;
+        let original = ayatsuri_import::from_moc3(&raw).map_err(|e| e.to_string())?;
+        let c = original.canvas;
+        let m = model.canvas;
+        if [m.width, m.height, m.origin_x, m.origin_y, m.pixels_per_unit]
+            != [c.width, c.height, c.origin_x, c.origin_y, c.pixels_per_unit]
+        {
+            return Err("The reference and project have different canvas settings.".into());
+        }
+        let meshes: HashMap<_, _> =
+            original.art_meshes.iter().map(|mesh| (&mesh.id, mesh)).collect();
+        if meshes.len() != model.art_meshes.len() {
+            return Err("Reference mesh count differs".into());
+        }
+        let mut slots = HashMap::new();
+        for mesh in &mut model.art_meshes {
+            let other = meshes.get(&mesh.id).ok_or_else(|| format!("Missing mesh {}", mesh.id))?;
+            if mesh.indices != other.indices
+                || mesh.uvs.len() != other.uvs.len()
+                || mesh
+                    .uvs
+                    .iter()
+                    .zip(&other.uvs)
+                    .any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() > 0.000001)
+            {
+                return Err(format!(
+                    "The geometry or atlas layout differs for {}. Use normal export for edited art.",
+                    mesh.id
+                ));
+            }
+            if slots.insert(other.texture, mesh.texture).is_some_and(|v| v != mesh.texture) {
+                return Err("Reference texture pages differ".into());
+            }
+            // Decimal XML can round a UV by one unit in the last place.
+            mesh.texture = other.texture;
+            mesh.uvs.clone_from(&other.uvs);
+        }
+        let mut refdata = Self {
+            manifest: (manifest.clone(), manifest_bytes),
+            textures: Vec::new(),
+            expressions: Vec::new(),
+            user_data: None,
+            physics: None,
+            display: None,
+            groups: None,
+        };
+        let mut used = HashSet::new();
+        let mut load = |name: &str, suffix: &str| -> Result<Vec<u8>, String> {
+            if !used.insert(name.to_lowercase()) {
+                return Err(format!("Duplicate output path {name}"));
+            }
+            read_file(root, name, suffix)
+        };
+        let pages = refs.get("Textures").and_then(Value::as_array).ok_or("Missing textures")?;
+        if pages.len() != pngs.len() || slots.len() != pages.len() {
+            return Err("Reference texture count differs".into());
+        }
+        for (index, entry) in pages.iter().enumerate() {
+            let rel = entry.as_str().ok_or("Expected a texture file name")?;
+            let bytes = load(rel, ".png")?;
+            let slot = *slots.get(&(index as u32)).ok_or("Unmatched atlas")? as usize;
+            let input = pngs.get(slot).ok_or("Missing texture slot")?;
+            let from_project = session.cached_atlas.as_ref().and_then(|c| c.get(slot)).is_some_and(
+                |&(len, hash)| len == input.len() && ayatsuri_import::cmo3_hash(input) == hash,
+            );
+            check_art(input, &bytes, from_project)?;
+            refdata.textures.push((rel.to_owned(), bytes));
+        }
+        if opt.expressions
+            && let Some(values) = refs.get("Expressions").and_then(Value::as_array)
+        {
+            for e in values {
+                let name = text(e, "Name")?;
+                let file = text(e, "File")?;
+                let bytes = load(file, ".exp3.json")?;
+                let doc = parse(&bytes)?;
+                for row in doc
+                    .get("Parameters")
+                    .and_then(Value::as_array)
+                    .ok_or("Missing expression parameters")?
+                {
+                    let id = text(row, "Id")?;
+                    if original.parameters.iter().any(|p| p.id == id)
+                        && !model.parameters.iter().any(|p| p.id == id)
+                    {
+                        return Err(format!("Expression {name} depends on removed parameter {id}"));
+                    }
+                }
+                refdata.expressions.push((name.to_owned(), file.to_owned(), bytes));
+            }
+        }
+        if let Some(file) = refs.get("UserData").and_then(Value::as_str) {
+            let bytes = load(file, ".userdata3.json")?;
+            let doc = parse(&bytes)?;
+            for row in doc.get("UserData").and_then(Value::as_array).ok_or("Invalid user data")? {
+                if text(row, "Target")? == "ArtMesh"
+                    && !model
+                        .art_meshes
+                        .iter()
+                        .any(|m| Some(m.id.as_str()) == row.get("Id").and_then(Value::as_str))
+                {
+                    return Err("User data refers to an unknown mesh".into());
+                }
+            }
+            refdata.user_data = Some((file.to_owned(), bytes));
+        }
+        if let Some(file) = refs.get("DisplayInfo").and_then(Value::as_str) {
+            let bytes = load(file, ".cdi3.json")?;
+            refdata.display = Some((parse(&bytes)?, bytes));
+        }
+        if opt.physics
+            && let Some(file) = refs.get("Physics").and_then(Value::as_str)
+            && let Some(rig) = &model.physics
+        {
+            let bytes = load(file, ".physics3.json")?;
+            let original = parse(&bytes)?;
+            let current = ayatsuri_import::to_physics3(rig);
+            let generated = parse(&current)?;
+            if original == generated
+                || (session.imported_physics.as_ref() == Some(&current)
+                    && close_physics(&original, &generated, false))
+            {
+                refdata.physics = Some(bytes);
+            } else {
+                log::info!("reference: edited physics, writing the current rig");
+            }
+        }
+        refdata.groups = manifest.get("Groups").and_then(Value::as_array).cloned();
+        Ok(refdata)
+    }
+}
+
+// The published texture can contain colour bleed in clear pixels.
+// Refuse unrelated or edited paintings even when they share a topology.
+fn check_art(src: &[u8], published: &[u8], from_project: bool) -> Result<(), String> {
+    if src == published {
+        return Ok(());
+    }
+    let size = ayatsuri_import::image_size(src).map_err(|e| e.to_string())?;
+    if size != ayatsuri_import::image_size(published).map_err(|e| e.to_string())?
+        || u64::from(size.0) * u64::from(size.1) > 128 * 1024 * 1024
+    {
+        return Err("Atlas dimensions differ or exceed the comparison limit".into());
+    }
+    let image = |data: &[u8]| {
+        image::load_from_memory(data).map(|i| i.into_rgba8()).map_err(|e| e.to_string())
+    };
+    let a = image(src)?;
+    let b = image(published)?;
+    // Compare premultiplied channels. The editor cache and the published
+    // atlas may use different padding, colour bleed and alpha rounding.
+    // Never apply tolerances to a page edited in this session.
+    let mut max_delta = 0u32;
+    let mut sum = 0u64;
+    let mut painted = 0u64;
+    for (a, b) in a.pixels().zip(b.pixels()) {
+        let (x, y) = (u32::from(a[3]), u32::from(b[3]));
+        if x == 0 && y == 0 {
+            continue;
+        }
+        painted += 1;
+        let mut delta = x.abs_diff(y) * 255;
+        for i in 0..3 {
+            delta = delta.max((u32::from(a[i]) * x).abs_diff(u32::from(b[i]) * y));
+        }
+        sum += u64::from(delta);
+        max_delta = max_delta.max(delta);
+    }
+    // Eight levels at any pixel, 0.05 levels on average over visible art.
+    if (!from_project && max_delta > 0) || max_delta > 8 * 255 || sum * 20 > painted * 255 {
+        return Err("Atlas artwork differs. Use normal export for edited art.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn reject_changed_art_and_allow_edge_rounding_only_on_cached_pages() {
+        fn image_with_pixel(red: u8, alpha: u8) -> Vec<u8> {
+            let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([64, 48, 20, 255]));
+            img.put_pixel(0, 0, image::Rgba([red, 48, 20, alpha]));
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            buf.into_inner()
+        }
+        let base = image_with_pixel(64, 255);
+        assert!(check_art(&base, &image_with_pixel(65, 255), true).is_ok());
+        assert!(check_art(&base, &image_with_pixel(65, 255), false).is_err());
+        assert!(check_art(&base, &image_with_pixel(128, 255), true).is_err());
+        assert!(check_art(&base, &image_with_pixel(64, 0), true).is_err());
+        assert!(check_art(&image_with_pixel(64, 0), &image_with_pixel(255, 0), false).is_ok());
+    }
+    #[test]
+    fn preserve_rounding_not_edits() {
+        assert!(close_physics(
+            &json!({"Position":{"Y":52.1}}),
+            &json!({"Position":{"Y":52.10000228881836}}),
+            false
+        ));
+        assert!(!close_physics(&json!({"Delay":52.1}), &json!({"Delay":52.10000228881836}), false));
+        assert!(!close_physics(
+            &json!({"Position":{"Y":52.1}}),
+            &json!({"Position":{"Y":52.4}}),
+            false
+        ));
+    }
+}

@@ -263,6 +263,14 @@ pub struct Session {
     /// The Cubism Editor project this model came from: path, size and
     /// hash. A .cmo3 export starts from that file while it is unchanged.
     pub cmo3_source: Option<(PathBuf, u64, u64)>,
+    /// Only an unmodified cached atlas can accept a published page with
+    /// different edge processing. A repack or a new painting invalidates it.
+    pub(crate) cached_atlas: Option<Vec<(usize, u64)>>,
+    pub(crate) imported_physics: Option<Vec<u8>>,
+    pub(crate) saved_curves: ayatsuri_import::SavedCurves,
+    /// Folder identifiers in the source project. The editor-only group for
+    /// loose parameters has an empty identifier.
+    pub(crate) cmo3_folders: Vec<(String, String)>,
     /// What the Cubism project this model came from said that the model
     /// has no place for (locks, parameter descriptions): a .cmo3 export
     /// gives it back.
@@ -959,9 +967,28 @@ impl Session {
         }
         s.cmo3_source =
             Some((path.to_path_buf(), bytes.len() as u64, ayatsuri_import::cmo3_hash(&bytes)));
+        s.model_groups = out.effect_groups;
+        s.saved_curves = out.saved_curves;
+        s.imported_physics = s.puppet.model().physics.as_ref().map(ayatsuri_import::to_physics3);
+        for (i, group) in s.groups.iter().enumerate() {
+            let id = if i >= out.param_groups.len() {
+                String::new()
+            } else {
+                out.folder_ids.get(&group.name).cloned().unwrap_or_else(|| format!("ParamGroup{i}"))
+            };
+            s.cmo3_folders.push((group.name.clone(), id));
+        }
+        if out.used_saved_atlas {
+            s.cached_atlas = Some(
+                s.texture_pngs.iter().map(|p| (p.len(), ayatsuri_import::cmo3_hash(p))).collect(),
+            );
+        }
         s.cubism_keep = keep;
         let [meshes, parts, deformers] = &hidden;
         s.hide(meshes, parts, deformers);
+        // The project has explicit combined axes. Heuristic XY pairs from
+        // the generic runtime importer would change its display settings.
+        s.combined.clear();
         for (px, py) in combined {
             let pair = (px as usize, py as usize);
             if !s.combined.contains(&pair) {
@@ -1674,6 +1701,10 @@ impl Session {
             art_by_page: HashMap::new(),
             bezier_nets: HashMap::new(),
             cmo3_source: None,
+            cached_atlas: None,
+            imported_physics: None,
+            saved_curves: Default::default(),
+            cmo3_folders: Vec::new(),
             cubism_keep: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
