@@ -18,6 +18,14 @@ pub(super) struct Reference {
     pub display: Option<(Value, Vec<u8>)>,
     pub groups: Option<Vec<Value>>,
     pub hit_areas: Option<Value>,
+    settings: Option<Settings>,
+}
+
+struct Settings {
+    file: String,
+    doc: Value,
+    original: Option<Vec<u8>>,
+    icon: Option<(String, Vec<u8>)>,
 }
 
 fn read_file(root: &Path, rel: &str, suffix: &str) -> Result<Vec<u8>, String> {
@@ -131,6 +139,30 @@ fn reference_meshes<'a>(
 }
 
 impl Reference {
+    pub fn add_settings(
+        &mut self,
+        job: &mut super::Job,
+        dir: &Path,
+        manifest: &Value,
+    ) -> Result<(), String> {
+        let Some(mut settings) = self.settings.take() else { return Ok(()) };
+        let output = manifest
+            .pointer("/FileReferences/Expressions")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let changed =
+            super::mesh_links::expression_hotkeys(&mut settings.doc, &self.expressions, output)?;
+        let bytes = match settings.original {
+            Some(bytes) if !changed => bytes,
+            _ => serde_json::to_vec_pretty(&settings.doc).map_err(|e| e.to_string())?,
+        };
+        if let Some((file, icon)) = settings.icon {
+            job.add(dir.join(file), &icon);
+        }
+        job.add(dir.join(settings.file), &bytes);
+        Ok(())
+    }
+
     pub fn open(
         path: &Path,
         dir: &Path,
@@ -198,6 +230,7 @@ impl Reference {
             display: None,
             groups: None,
             hit_areas: manifest.get("HitAreas").cloned(),
+            settings: None,
         };
         let mut used = HashSet::new();
         let mut load = |name: &str, suffix: &str| -> Result<Vec<u8>, String> {
@@ -258,6 +291,38 @@ impl Reference {
                 file.to_owned(),
                 if changed { ayatsuri_import::cubism_json(&doc) } else { bytes },
             ));
+        }
+        if migration.vtube {
+            let name = path.file_name().and_then(|s| s.to_str()).ok_or("Invalid model name")?;
+            let stem = name.strip_suffix(".model3.json").ok_or("Expected .model3.json")?;
+            let output_name = super::safe(&opt.name);
+            let bytes = load(&format!("{stem}.vtube.json"), ".vtube.json")?;
+            let mut doc = parse(&bytes)?;
+            let references =
+                doc.get_mut("FileReferences").ok_or("Missing VTube Studio FileReferences")?;
+            if text(references, "Model")? != name {
+                return Err("The VTube Studio settings refer to a different model".into());
+            }
+            let icon = if let Some(icon) =
+                references.get("Icon").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                let ext = icon.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+                if !matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png") {
+                    return Err("Invalid VTube Studio icon".into());
+                }
+                Some((icon.into(), load(icon, &format!(".{ext}"))?))
+            } else {
+                None
+            };
+            *references.get_mut("Model").ok_or("Missing VTube Studio Model")? =
+                Value::String(format!("{output_name}.model3.json"));
+            let changed = links.vtube(&mut doc)?;
+            refdata.settings = Some(Settings {
+                file: format!("{output_name}.vtube.json"),
+                doc,
+                original: (!changed && output_name == stem).then_some(bytes),
+                icon,
+            });
         }
         if let Some(file) = refs.get("DisplayInfo").and_then(Value::as_str) {
             let bytes = load(file, ".cdi3.json")?;

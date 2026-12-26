@@ -21,9 +21,11 @@ mod reference;
 
 /// When reopening a renamed project, its own IDs already have the new
 /// spelling. Supply the saved map to connect it to an earlier reference.
+/// VTube Studio settings can contain private information and are opt-in.
 #[derive(Clone, Default)]
 pub struct Migration {
     pub reference_ids: Option<ayatsuri_core::mesh_ids::MeshIdMap>,
+    pub vtube: bool,
 }
 
 pub struct Options {
@@ -277,7 +279,7 @@ pub fn prepare_with_migration(
     path: Option<&Path>,
     migration: &Migration,
 ) -> Result<Job, String> {
-    if path.is_none() && migration.reference_ids.is_some() {
+    if path.is_none() && (migration.vtube || migration.reference_ids.is_some()) {
         return Err("Choose the reference .model3.json before migrating settings".into());
     }
     if path.is_some() {
@@ -303,7 +305,7 @@ pub fn prepare_with_migration(
         }
     }
     let (base_pngs, _) = crate::session::prune_pages(&mut base, s.texture_pngs.clone());
-    let reference = path
+    let mut reference = path
         .map(|file| reference::Reference::open(file, dir, &mut base, &base_pngs, s, opt, migration))
         .transpose()?;
     let expanded = crate::inherit_export::expand(&base, &base_pngs)?;
@@ -498,11 +500,14 @@ pub fn prepare_with_migration(
         "FileReferences": refs,
         "Groups": groups,
     });
-    if let Some(hits) = reference.as_ref().and_then(|r| r.hit_areas.as_ref()) {
-        model3
-            .as_object_mut()
-            .ok_or("Invalid model manifest")?
-            .insert("HitAreas".into(), hits.clone());
+    if let Some(r) = &mut reference {
+        if let Some(hits) = &r.hit_areas {
+            model3
+                .as_object_mut()
+                .ok_or("Invalid model manifest")?
+                .insert("HitAreas".into(), hits.clone());
+        }
+        r.add_settings(&mut job, dir, &model3)?;
     }
     let manifest_file = dir.join(format!("{name}.model3.json"));
     if let Some(r) = &reference
