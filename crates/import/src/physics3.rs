@@ -235,6 +235,12 @@ pub fn cubism_json(doc: &serde_json::Value) -> Vec<u8> {
                 Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.0e15 => {
                     Value::from(f as i64)
                 }
+                // json! widens f32 into f64. Emit the short representation
+                // only for widened numbers that survive a round trip.
+                Some(f) if n.is_f64() && f64::from(f as f32) == f => {
+                    let short = (f as f32).to_string().parse::<f64>().unwrap_or(f);
+                    if short as f32 == f as f32 { Value::from(short) } else { v.clone() }
+                }
                 _ => v.clone(),
             },
             Value::Array(a) => Value::Array(a.iter().map(ints).collect()),
@@ -339,6 +345,16 @@ pub fn from_physics3(bytes: &[u8]) -> Result<PhysicsRig, ImportError> {
 #[cfg(test)]
 mod cubism_json_tests {
     use super::*;
+
+    #[test]
+    fn physics_floats_round_trip_without_widening_noise() {
+        let v = serde_json::json!([0.9f32, 52.100002f32, 0.12345678912345f64]);
+        let bytes = cubism_json(&v);
+        let parsed: Vec<f64> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed[0], 0.9);
+        assert_eq!(parsed[1] as f32, 52.100002f32);
+        assert_eq!(parsed[2], 0.12345678912345f64);
+    }
 
     #[test]
     fn whole_numbers_are_integers_and_order_is_kept() {
