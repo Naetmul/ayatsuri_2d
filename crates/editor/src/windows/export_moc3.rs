@@ -20,6 +20,7 @@ impl EditorUi {
         let mut open = true;
         let mut go_moc3 = false;
         let mut pick_reference = false;
+        let mut pick_ids = false;
         let mut go_cmo3 = false;
         let mut go_image: Option<(u32, bool, bool)> = None;
         let canvas = self.session.as_ref().map(|s| s.puppet.model().canvas);
@@ -193,6 +194,7 @@ impl EditorUi {
                                     && ui.button(egui::RichText::new("Clear").size(16.0)).clicked()
                                 {
                                     dlg.reference_model = None;
+                                    dlg.migration = Default::default();
                                     dlg.reference_error = None;
                                 }
                             });
@@ -235,6 +237,19 @@ impl EditorUi {
                             ui.label(egui::RichText::new(
                                 "Keep matching textures, expressions, user data and groups. Choose an empty output folder.",
                             ).size(16.0));
+                            ui.horizontal_wrapped(|ui| {
+                                pick_ids = ui.button(crate::i18n::tr("Load ID map…")).clicked();
+                                let saved = dlg.migration.reference_ids.as_ref();
+                                let count = saved.or_else(||self.session.as_ref().map(|s|s.mesh_id_changes()))
+                                    .map_or(0,|ids|ids.len());
+                                ui.label(crate::i18n::trf("{count} ID changes",&[("count",&count)]));
+                                if saved.is_some() && ui.button(crate::i18n::tr("Clear")).clicked(){
+                                    dlg.migration.reference_ids = None;
+                                    dlg.reference_error = None;
+                                }
+                            });
+                            ui.checkbox(&mut dlg.migration.vtube,crate::i18n::tr("Copy VTube Studio settings and icon"))
+                                .on_hover_text(crate::i18n::tr("This file may contain private settings. Keep it local."));
                         }
                         if let Some(side) = dlg.texture_size
                             && side > 16384
@@ -349,6 +364,11 @@ impl EditorUi {
                     .set_title("Reference model · .model3.json")
                     .add_filter("Live2D model", &["json"])
                     .pick_file()
+            });
+        } else if pick_ids {
+            let Some(dlg) = self.export_dlg.take() else { return };
+            self.pick_async(crate::panels::PickFor::ExportMeshIds(Box::new(dlg)), || {
+                rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file()
             });
         } else if go_moc3 {
             let Some(dlg) = self.export_dlg.take() else { return };
@@ -498,11 +518,12 @@ impl EditorUi {
         };
         // what reads the session happens now; the pages and the writing go
         // to a thread of their own, so the editor keeps drawing
-        let job = match crate::export::prepare_with_reference(
+        let job = match crate::export::prepare_with_migration(
             s,
             dir,
             &opt,
             dlg.reference_model.as_deref(),
+            &dlg.migration,
         ) {
             Ok(job) => job,
             Err(e) => {

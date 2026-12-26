@@ -340,6 +340,7 @@ impl EditorUi {
                 // offer a template to start from
                 let fresh =
                     s.puppet.model().parameters.is_empty() && s.aom_path.is_none() && from_art;
+                self.mesh_ids_dlg = None;
                 self.session = Some(s);
                 self.selected = None;
                 self.view_zoom = 1.0;
@@ -505,6 +506,7 @@ impl EditorUi {
             log::info!("a file dialog is already open");
             if let PickFor::ExportMoc3(dlg)
             | PickFor::ExportCmo3(dlg)
+            | PickFor::ExportMeshIds(dlg)
             | PickFor::ExportReference(dlg) = why
             {
                 self.export_dlg = Some(*dlg);
@@ -547,11 +549,27 @@ impl EditorUi {
             (PickFor::ExportReference(mut dlg), picked) => {
                 if let Some(path) = picked {
                     dlg.reference_model = Some(path);
+                    dlg.migration = Default::default();
                     dlg.reference_error = None;
                     dlg.texture_size = None;
                 }
                 self.export_dlg = Some(*dlg);
             }
+            (PickFor::ExportMeshIds(mut dlg), picked) => {
+                if let Some(path) = picked {
+                    dlg.migration.reference_ids = None;
+                    match crate::mesh_ids::read(&path) {
+                        Ok(ids) => {
+                            dlg.migration.reference_ids = Some(ids);
+                            dlg.reference_error = None;
+                        }
+                        Err(e) => dlg.reference_error = Some(e),
+                    }
+                }
+                self.export_dlg = Some(*dlg);
+            }
+            (PickFor::ReadMeshIds, Some(path)) => self.load_mesh_ids(&path),
+            (PickFor::WriteMeshIds(ids), Some(path)) => self.save_mesh_ids(&path, &ids),
             // a cancelled folder pick leaves the export dialog as it was
             (PickFor::ExportMoc3(dlg), None) => self.export_dlg = Some(*dlg),
             (PickFor::ExportCmo3(dlg), Some(path)) => self.export_cmo3_to(&dlg, &path),

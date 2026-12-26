@@ -29,6 +29,7 @@ mod home;
 mod inspector;
 mod keys;
 mod lifecycle;
+mod mesh_ids;
 mod original;
 mod param_ctrl;
 mod param_menu;
@@ -740,6 +741,7 @@ pub struct EditorUi {
     /// The Rename dialog of a deformer or an art mesh: which, the name and
     /// ID being typed, and whether the last ID was refused.
     def_rename: Option<(Sel, String, String, bool)>,
+    mesh_ids_dlg: Option<mesh_ids::Draft>,
     /// The Conversion Divisions dialog: the warp and the columns and rows
     /// being set.
     def_division: Option<(usize, u32, u32)>,
@@ -1659,6 +1661,9 @@ pub(crate) enum PickFor {
     RenderFolder,
     ExportMoc3(Box<ExportDlg>),
     ExportReference(Box<ExportDlg>),
+    ExportMeshIds(Box<ExportDlg>),
+    ReadMeshIds,
+    WriteMeshIds(ayatsuri_core::mesh_ids::MeshIdMap),
     /// Save As for the Cubism Editor project.
     ExportCmo3(Box<ExportDlg>),
     WorkspaceExport,
@@ -1803,6 +1808,7 @@ struct PhysBake {
 pub(crate) struct ExportDlg {
     pub(crate) name: String,
     pub(crate) reference_model: Option<std::path::PathBuf>,
+    pub(crate) migration: crate::export::Migration,
     pub(crate) reference_error: Option<String>,
     pub(crate) version: usize,
     pub(crate) physics: bool,
@@ -2017,6 +2023,7 @@ impl Default for EditorUi {
             anim_wanted: std::cell::Cell::new(false),
             anim_slot: None,
             def_rename: None,
+            mesh_ids_dlg: None,
             def_division: None,
             td_division: None,
             toolbar_reset: false,

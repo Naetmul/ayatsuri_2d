@@ -97,6 +97,7 @@ impl EditorUi {
             match Session::create(&ui.ctx().clone(), name, new.author, model) {
                 Ok(mut s) => {
                     s.timelapse_pref = Some(record);
+                    self.mesh_ids_dlg = None;
                     self.session = Some(s);
                     self.selected = None;
                     self.multi_sel.clear();
@@ -610,6 +611,7 @@ impl EditorUi {
         if let Some(s) = &self.session {
             s.discard_autosave();
         }
+        self.mesh_ids_dlg = None;
         self.session = None;
         self.mesh_locked.clear();
         self.def_locked.clear();

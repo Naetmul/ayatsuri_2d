@@ -140,6 +140,7 @@ impl EditorUi {
         self.api_prompt_window(&ui.ctx().clone());
         self.api_window(ui);
         self.def_rename_window(&ui.ctx().clone());
+        self.mesh_ids_window(ui.ctx());
         self.bone_folder_window(&ui.ctx().clone());
         if std::mem::take(&mut self.stroke_confirm) {
             self.apply_stroke_mesh();
@@ -1009,6 +1010,11 @@ impl EditorUi {
                         ui.close();
                     }
                     ui.separator();
+                    if ui.add_enabled(self.session.is_some() && self.mesh_edit.is_none(),
+                        egui::Button::new(crate::i18n::tr("Art Mesh IDs…"))).clicked() {
+                        self.open_mesh_ids();
+                        ui.close();
+                    }
                     let has_sel = !self.selection_meshes().is_empty();
                     ui.menu_button(crate::i18n::tr("Deformer"), |ui| {
                         if ui
