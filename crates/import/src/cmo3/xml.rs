@@ -82,13 +82,29 @@ impl Doc {
                 }
                 Event::Text(ref t) => {
                     if let (Some(&cur), Ok(raw)) = (stack.last(), t.decode())
-                        && !raw.trim().is_empty()
                         && let Some(n) = nodes.get_mut(cur)
+                        && (n.tag == "s" || !raw.trim().is_empty())
                     {
-                        match quick_xml::escape::unescape(&raw) {
-                            Ok(s) => n.text.push_str(&s),
-                            Err(_) => n.text.push_str(&raw),
+                        n.text.push_str(&raw);
+                    }
+                }
+                // quick-xml delivers references separately from text. A name
+                // such as "A & B" must survive import and a second save.
+                Event::GeneralRef(ref r) => {
+                    if let Some(n) = stack.last().and_then(|&i| nodes.get_mut(i)) {
+                        if let Some(c) = r.resolve_char_ref().map_err(|e| err(e.to_string()))? {
+                            n.text.push(c);
+                        } else {
+                            let name = r.decode().map_err(|e| err(e.to_string()))?;
+                            let s = quick_xml::escape::resolve_xml_entity(&name)
+                                .ok_or_else(|| err(format!("unknown XML entity {name}")))?;
+                            n.text.push_str(s);
                         }
+                    }
+                }
+                Event::CData(ref t) => {
+                    if let Some(n) = stack.last().and_then(|&i| nodes.get_mut(i)) {
+                        n.text.push_str(&t.decode().map_err(|e| err(e.to_string()))?);
                     }
                 }
                 Event::Eof => break,

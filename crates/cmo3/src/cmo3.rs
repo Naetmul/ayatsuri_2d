@@ -17,6 +17,39 @@ pub struct Cmo3Model {
     pub graph: ModelGraph,
 }
 
+// Different Cubism versions can print the same f32 with different trailing
+// digits. Keep the spelling in the source for untouched rows, even when an
+// unrelated edit causes the graph to be serialized. Never round an edit
+// back to a nearby value, including a change in the sign of zero.
+fn keep_float_text(original: &xml::Element, edited: &mut xml::Element) {
+    if original.name != edited.name
+        || original.attr("xs.n") != edited.attr("xs.n")
+        || original.attr("xs.id") != edited.attr("xs.id")
+    {
+        return;
+    }
+    if matches!(edited.name.as_str(), "float-array" | "f") {
+        if let ([xml::Node::Text(before)], [xml::Node::Text(after)]) =
+            (original.children.as_slice(), edited.children.as_mut_slice())
+            && before != after
+        {
+            let bits = |s: &str| s.parse::<f32>().map(f32::to_bits);
+            if before
+                .split_ascii_whitespace()
+                .map(bits)
+                .eq(after.split_ascii_whitespace().map(bits))
+                && before.split_ascii_whitespace().all(|s| bits(s).is_ok())
+            {
+                after.clone_from(before);
+            }
+        }
+        return;
+    }
+    for (a, b) in original.child_elements().zip(edited.child_elements_mut()) {
+        keep_float_text(a, b);
+    }
+}
+
 impl Cmo3Model {
     /// Parses a `.cmo3` from raw bytes.
     pub fn read(bytes: &[u8]) -> Result<Self> {
@@ -62,6 +95,9 @@ impl Cmo3Model {
     /// Re-emits the graph as main.xml bytes, completing the prologue for classes added after read.
     pub fn render_main_xml(&self) -> Result<Vec<u8>> {
         let mut doc = model::write_model(&self.graph);
+        if let Some(bytes) = self.stored_main_xml() {
+            keep_float_text(&xml::parse(bytes)?.root, &mut doc.root);
+        }
         crate::author::complete_prologue(&mut doc)?;
         Ok(xml::write(&doc))
     }
@@ -318,6 +354,31 @@ mod tests {
         let back = Cmo3Model::read(&bytes).unwrap();
         assert_eq!(back.stored_main_xml(), model.stored_main_xml());
         assert_eq!(Cmo3Model::get_version(&bytes), Some(Cmo3Version::V5));
+    }
+
+    #[test]
+    fn preserve_unedited_coordinate_spelling_without_masking_small_edits() {
+        let mut archive = tiny_model().archive;
+        let main = archive.entries.iter_mut().find(|e| e.tag == TAG_MAIN_XML).unwrap();
+        let row = r#"<float-array xs.n="positions" count="2">7.4505806E-9 -0.0</float-array>"#;
+        main.content = std::str::from_utf8(&main.content)
+            .unwrap()
+            .replace("</CModelSource>", &format!("{row}\r\n</CModelSource>"))
+            .into_bytes();
+        let model = Cmo3Model::read_archive(archive).unwrap();
+        let root = model.root().unwrap();
+        root.borrow_mut().set_field("name", Value::str("edited"));
+        let saved = String::from_utf8(model.render_main_xml().unwrap()).unwrap();
+        assert!(saved.contains(row));
+        let changed = 7.4505806e-9_f32.next_up();
+        root.borrow_mut().set_field("positions", Value::FloatArray(vec![changed, 0.0]));
+        let again = Cmo3Model::read(&model.write().unwrap()).unwrap();
+        let Some(Value::FloatArray(values)) = again.root().unwrap().borrow().lookup("positions")
+        else {
+            panic!("positions lost");
+        };
+        assert_eq!(values[0].to_bits(), changed.to_bits());
+        assert_eq!(values[1].to_bits(), 0.0_f32.to_bits());
     }
 
     #[test]
