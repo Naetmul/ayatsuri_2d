@@ -323,6 +323,15 @@ fn sampled_visibility_axis_preserves_all_anchors_and_rejects_a_moved_vertex() {
     let m = &export.art_meshes[0];
     assert_eq!(m.binding.axes[0].keys.len(), 13);
     assert_eq!(m.opacities.len(), 39);
+    let width = old.vertex_count as usize * 2;
+    for (source, hidden) in old.positions.chunks_exact(width).zip(m.positions.chunks_exact(width)) {
+        let points = source.as_chunks::<2>().0;
+        for axis in 0..2 {
+            let mean = points.iter().map(|p| f64::from(p[axis])).sum::<f64>() / points.len() as f64;
+            assert!((f64::from(hidden[axis]) - mean).abs() < 1e-6);
+        }
+        assert!(hidden.as_chunks::<2>().0.iter().all(|p| p == &hidden[..2]));
+    }
     assert_eq!(&m.positions[old.positions.len()..], old.positions.repeat(2));
     assert_eq!(&m.opacities[26..], old.opacities);
     assert_eq!(m.multiply, old.multiply.repeat(3));
@@ -332,6 +341,33 @@ fn sampled_visibility_axis_preserves_all_anchors_and_rejects_a_moved_vertex() {
     c.imported.model.art_meshes[0].positions[0] += 0.125;
     assert_eq!(c.saved_curves.apply(&mut c.imported.model), 0);
     assert!(matches!(patch_project(&c, &source), Patched::Rebuild(_)));
+}
+
+#[test]
+fn collapsed_rotation_offsets_keep_source_units_until_a_vertex_is_edited() {
+    let mut input = gradient_model();
+    let m = &mut input.model;
+    m.canvas.pixels_per_unit = 10.;
+    edit::create_rotation_deformer(m, &[0], None, "Spin".into()).unwrap();
+    m.art_meshes[0].positions = vec![0.1, 0., 0.3, 0., 0.3, 0.4, 0.2, 0.4];
+    let (source, _) = written(&input);
+    let mut c = from_cmo3(&source, "offset").unwrap();
+    let p = parameter(&mut c);
+    let opt = Options { collapse_from: Some(1.), ..Default::default() };
+    visibility::bind(&mut c.imported.model, &[Target::ArtMesh(0)], p, opt).unwrap();
+    let saved = roundtrip(&c, &source);
+    let mut edited = c.imported.model.clone();
+    let mut reopened = saved.imported.model.clone();
+    c.saved_curves.apply(&mut edited);
+    saved.saved_curves.apply(&mut reopened);
+    let positions = &edited.art_meshes[0].positions;
+    assert_eq!(positions, &reopened.art_meshes[0].positions);
+    assert_eq!(&positions[16..], [2.25, 2.].repeat(4));
+    let mesh = &mut c.imported.model.art_meshes[0];
+    mesh.positions[16] = mesh.positions[16].next_up();
+    let changed = mesh.positions.clone();
+    c.saved_curves.apply(&mut c.imported.model);
+    assert_eq!(c.imported.model.art_meshes[0].positions, changed);
 }
 
 #[test]

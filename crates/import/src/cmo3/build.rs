@@ -10,8 +10,9 @@
 // pixels per unit there; under a warp the 0..1 grid space is shared.
 
 use ayatsuri_format::model::{
-    Binding, BindingAxis, BlendShape, Deformer, DeformerKind, Glue, Model, Parameter, PhysicsGroup,
-    PhysicsInput, PhysicsOutput, PhysicsRange, PhysicsRig, RotationData, WarpData, WeightLimit,
+    Binding, BindingAxis, BlendShape, Canvas, Deformer, DeformerKind, Glue, Model, Parameter,
+    PhysicsGroup, PhysicsInput, PhysicsOutput, PhysicsRange, PhysicsRig, RotationData, WarpData,
+    WeightLimit,
 };
 
 use super::extract::{self, Extract, Form};
@@ -37,6 +38,19 @@ enum Space {
     Rotation,
     /// A rotation that itself sits inside a warp.
     RotationInWarp,
+}
+
+impl Space {
+    fn point(self, c: Canvas, x: f32, y: f32) -> (f32, f32) {
+        let ppu = c.pixels_per_unit.max(1e-6);
+        match self {
+            // Cubism computes the inverse once in f32. Dividing every point
+            // directly rounds a substantial fraction of the grid differently.
+            Self::Root => ((x - c.origin_x) * ppu.recip(), (y - c.origin_y) * ppu.recip()),
+            Self::Warp => (x, y),
+            Self::Rotation | Self::RotationInWarp => (x / ppu, y / ppu),
+        }
+    }
 }
 
 /// What comes back from a project.
@@ -354,13 +368,7 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
     };
     let c = model.canvas;
     let ppu = c.pixels_per_unit.max(1e-6);
-    let to = |space: Space, x: f32, y: f32| match space {
-        // Cubism computes the inverse once in f32. Dividing every point
-        // directly rounds a substantial fraction of the grid differently.
-        Space::Root => ((x - c.origin_x) * ppu.recip(), (y - c.origin_y) * ppu.recip()),
-        Space::Warp => (x, y),
-        Space::Rotation | Space::RotationInWarp => (x / ppu, y / ppu),
-    };
+    let to = |space: Space, x, y| space.point(c, x, y);
     let convert = |space: Space, pts: &[f32]| -> Vec<f32> {
         pts.as_chunks::<2>()
             .0
@@ -527,7 +535,7 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
                 target,
                 sample,
                 &param_ids,
-                |p| convert(space, p),
+                (space, c),
             );
         }
         if matches!(space, Space::Rotation | Space::RotationInWarp) {
@@ -629,7 +637,7 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         if let Some(sample) = &m.samples {
             let parent_id =
                 parent.and_then(|i| model.deformers.get(i as usize)).map(|d| d.id.clone());
-            saved_curves.remember_mesh(parent_id, am, sample, &param_ids, |p| convert(space, p));
+            saved_curves.remember_mesh(parent_id, am, sample, &param_ids, (space, c));
         }
         if matches!(space, Space::Rotation | Space::RotationInWarp) {
             saved_curves.remember_pixels(&m.id, &m.forms, &slots, m.samples.as_ref(), &param_ids);

@@ -1,7 +1,7 @@
 //! Retain the editor's sparse keys. Dense, project-generated forms are a
 //! runtime export cache only. Discard a cache hit as soon as any of the
 //! channels it would replace has changed, including a curve setting.
-use super::{binding_of, colors_of, extract::Sampled};
+use super::{Canvas, Space, binding_of, colors_of, extract::Sampled};
 use ayatsuri_core::visibility::{self, Layer};
 use ayatsuri_format::model::{ArtMesh, Binding, BindingAxis, Deformer, DeformerKind, Model};
 use std::collections::HashMap;
@@ -38,16 +38,11 @@ impl Grid {
             screen: m.screen.clone(),
         }
     }
-    fn expanded(
-        data: &Sampled,
-        params: &[String],
-        per: usize,
-        mesh: bool,
-        convert: impl Fn(&[f32]) -> Vec<f32>,
-    ) -> Option<Self> {
+    fn expanded(data: &Sampled, params: &[String], per: usize, mesh: bool) -> Option<Self> {
         let (binding, slots) = binding_of(&data.bindings, &data.forms, params).ok()?;
         let n = slots.len();
         if n == 0
+            || !per.is_multiple_of(2)
             || n != binding.keyform_count()
             || data.forms.iter().any(|f| {
                 f.positions.len() != per
@@ -63,11 +58,10 @@ impl Grid {
         let mut opacity = vec![1.; n];
         let mut orders = if mesh { vec![0.; n] } else { vec![] };
         for (form, &s) in data.forms.iter().zip(&slots) {
-            let pts = convert(&form.positions);
-            if pts.len() != per || s >= n {
+            if s >= n {
                 return None;
             }
-            positions.get_mut(s * per..(s + 1) * per)?.copy_from_slice(&pts);
+            positions.get_mut(s * per..(s + 1) * per)?.copy_from_slice(&form.positions);
             *opacity.get_mut(s)? = form.opacity;
             if mesh {
                 *orders.get_mut(s)? = form.draw_order;
@@ -168,11 +162,20 @@ impl Growth {
 
 impl Entry {
     fn for_export(&self, edited: &Grid) -> Option<Grid> {
-        if edited == &self.original {
-            Some(self.runtime.clone())
+        // A project patch computes each mean in source coordinates. Replay
+        // the axis there as well, then round to editor units just once.
+        let mut grid = if edited == &self.original {
+            self.runtime.clone()
         } else {
-            self.runtime.with_axis(&self.original.growth(edited)?)
+            self.runtime.with_axis(&self.original.growth(edited)?)?
+        };
+        let (space, canvas) = self.source;
+        if !matches!(space, Space::Warp) {
+            for [x, y] in grid.positions.as_chunks_mut::<2>().0 {
+                (*x, *y) = space.point(canvas, *x, *y);
+            }
         }
+        Some(grid)
     }
 }
 
@@ -180,6 +183,7 @@ struct Entry {
     id: String,
     parent: Option<String>,
     original: Grid,
+    source: (Space, Canvas),
     runtime: Grid,
 }
 
@@ -242,8 +246,7 @@ impl SavedCurves {
         if !(ppu.is_finite() && ppu > 0.) {
             return 0;
         }
-        // A new axis can repeat the original points, or pin a whole form
-        // to its first point. Verify every value in editor units first.
+        // A new axis can repeat the original points or collapse a whole form.
         let offsets = |id: &str, values: &[f32], forms: usize| -> Option<Vec<f32>> {
             let px = self.pixels.get(aliases.get(id).map_or(id, String::as_str))?;
             let width = values.len().checked_div(forms)?;
@@ -261,8 +264,12 @@ impl SavedCurves {
                     if values.len() == px.len() {
                         return None;
                     }
+                    // Authored forms average in editor units, while expanded
+                    // samples average in pixels. Accept only an exact match.
+                    let mut expected: Vec<_> = raw.iter().map(|p| p / ppu).collect();
+                    visibility::pin(&mut expected);
                     visibility::pin(raw);
-                    if !same(raw) {
+                    if expected != pts && !same(raw) {
                         return None;
                     }
                 }
@@ -358,12 +365,12 @@ impl SavedCurves {
         d: &Deformer,
         sample: &Sampled,
         params: &[String],
-        convert: impl Fn(&[f32]) -> Vec<f32>,
+        source: (Space, Canvas),
     ) {
         let Some(original) = Grid::warp(d) else { return };
         let per = original.positions.len() / original.opacity.len().max(1);
-        if let Some(runtime) = Grid::expanded(sample, params, per, false, convert) {
-            self.warps.push(Entry { id: d.id.clone(), parent, original, runtime });
+        if let Some(runtime) = Grid::expanded(sample, params, per, false) {
+            self.warps.push(Entry { id: d.id.clone(), parent, original, source, runtime });
         }
     }
     pub(super) fn remember_mesh(
@@ -372,11 +379,17 @@ impl SavedCurves {
         m: &ArtMesh,
         sample: &Sampled,
         params: &[String],
-        convert: impl Fn(&[f32]) -> Vec<f32>,
+        source: (Space, Canvas),
     ) {
         let per = m.vertex_count as usize * 2;
-        if let Some(runtime) = Grid::expanded(sample, params, per, true, convert) {
-            self.meshes.push(Entry { id: m.id.clone(), parent, original: Grid::mesh(m), runtime });
+        if let Some(runtime) = Grid::expanded(sample, params, per, true) {
+            self.meshes.push(Entry {
+                id: m.id.clone(),
+                parent,
+                original: Grid::mesh(m),
+                source,
+                runtime,
+            });
         }
     }
     /// Fill a throwaway export copy only. Edited targets go through the

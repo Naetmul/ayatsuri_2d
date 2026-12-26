@@ -60,14 +60,21 @@ impl Layer {
     }
 }
 
-/// Pin each form to its own first point. This works in any parent space,
-/// without choosing a model-specific coordinate or scaling other objects.
+/// Collapse one keyform about the arithmetic mean of its own control points.
+/// Accumulate in f64 so even large finite f32 coordinates can be averaged
+/// before rounding the anchor once for all points in this form.
 pub fn pin(points: &mut [f32]) {
-    if let [x, y, rest @ ..] = points {
-        for pair in rest.as_chunks_mut::<2>().0 {
-            pair.copy_from_slice(&[*x, *y]);
-        }
+    let (pairs, tail) = points.as_chunks_mut::<2>();
+    if pairs.is_empty() || !tail.is_empty() {
+        return;
     }
+    let (mut x, mut y) = (0., 0.);
+    for &[px, py] in pairs.iter() {
+        x += f64::from(px);
+        y += f64::from(py);
+    }
+    let n = pairs.len() as f64;
+    pairs.fill([(x / n) as f32, (y / n) as f32]);
 }
 
 fn target_info(m: &Model, t: Target) -> Option<(&Binding, Option<u32>, bool)> {
@@ -459,4 +466,39 @@ pub fn bind(
         )?;
     }
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_uses_each_forms_mean_only_at_the_hidden_end() {
+        let axis = BindingAxis { parameter: 1, keys: vec![0., 0.75, 1.] };
+        // Asymmetric triangles with different centres, not bounding-box midpoints.
+        let forms = [-2., 1., 4., 1., -2., 7., 7., 4., 7., -2., 1., -2.];
+        let collapsed = [0., 3., 0., 3., 0., 3., 5., 0., 5., 0., 5., 0.];
+        for show_at_max in [false, true] {
+            let mut positions = forms.repeat(3);
+            let mut opacity = [1.; 6];
+            let layer = Layer::Fade { show_at_max, collapse: true };
+            apply_layer(&mut opacity, Some(&mut positions), &axis, layer);
+            let hidden = if show_at_max { 0 } else { 2 };
+            for (i, level) in positions.chunks_exact(forms.len()).enumerate() {
+                assert_eq!(level, if i == hidden { &collapsed } else { &forms });
+            }
+            assert_eq!(&opacity[2 * hidden..2 * hidden + 2], &[0., 0.]);
+        }
+    }
+
+    #[test]
+    fn pin_keeps_large_finite_values_and_ignores_incomplete_pairs() {
+        let mut points = [f32::MAX, 1., f32::MAX, -3.];
+        pin(&mut points);
+        assert_eq!(points, [f32::MAX, -1., f32::MAX, -1.]);
+        let mut incomplete = [1., 2., 3., 4., 5.];
+        pin(&mut incomplete);
+        assert_eq!(incomplete, [1., 2., 3., 4., 5.]);
+        pin(&mut []);
+    }
 }
