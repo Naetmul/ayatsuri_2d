@@ -65,12 +65,9 @@ fn encode(s: &Session, name: &str, editor: Cmo3Editor, rebuild: bool) -> Result<
             combined: &combined,
         },
     };
-    if !rebuild && let Some((from, len, hash)) = &s.cmo3_source {
-        let source = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
-        if source.len() as u64 != *len || ayatsuri_import::cmo3_hash(&source) != *hash {
-            return Err(tr("The source project changed after import.").into());
-        }
-        return match ayatsuri_import::to_cmo3_onto(&export, editor, &source) {
+    if !rebuild && s.cmo3_source.is_some() {
+        let source = s.verified_cmo3()?;
+        return match ayatsuri_import::to_cmo3_onto_with_ids(&export, editor, &source, &s.mesh_ids) {
             Ok(Patched::Done { bytes, changed }) => {
                 log::info!("cmo3: preserved the imported project, {changed} changes");
                 Ok(bytes)

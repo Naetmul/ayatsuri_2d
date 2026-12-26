@@ -543,7 +543,7 @@ impl EditorUi {
                 let id = need(args, "object")?;
                 let new = need(args, "name")?.to_string();
                 if let Some(i) = find_mesh(id) {
-                    s.edit(|m| ayatsuri_core::edit::rename_art_mesh(m, i, &new));
+                    s.change_mesh_id(i, &new)?;
                 } else if let Some(i) = find_deformer(id) {
                     s.edit(|m| ayatsuri_core::edit::rename_deformer(m, i, &new));
                 } else if let Some(i) = find_part(id) {

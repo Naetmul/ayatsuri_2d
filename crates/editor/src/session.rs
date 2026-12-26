@@ -213,6 +213,8 @@ pub struct Session {
     /// Wire colours picked for art meshes, by mesh id: the mesh's lines and
     /// points draw in it instead of the overlay colour.
     pub mesh_colors: std::collections::HashMap<String, [u8; 3]>,
+    /// Stable source IDs for the saved curves, .cmo3 and published references.
+    pub(crate) mesh_ids: ayatsuri_core::mesh_ids::MeshIdMap,
     /// Name, visibility and reset shape of meshes an edit removed, by id,
     /// so undoing the delete gets them back.
     departed: HashMap<String, MeshExtras>,
@@ -258,19 +260,14 @@ pub struct Session {
     /// no mesh uses.
     pub layer_pages: Vec<bool>,
     /// Reset shapes by (mesh ID, page), see `stash_art`.
-    art_by_page: HashMap<(String, u32), (Vec<f32>, Vec<u16>)>,
+    pub(crate) art_by_page: HashMap<(String, u32), (Vec<f32>, Vec<u16>)>,
     pub bezier_nets: HashMap<(usize, usize), ayatsuri_core::bezier::Lattice>,
     /// The Cubism Editor project this model came from: path, size and
     /// hash. A .cmo3 export starts from that file while it is unchanged.
     pub cmo3_source: Option<(PathBuf, u64, u64)>,
-    /// Only an unmodified cached atlas can accept a published page with
-    /// different edge processing. A repack or a new painting invalidates it.
-    pub(crate) cached_atlas: Option<Vec<(usize, u64)>>,
-    pub(crate) imported_physics: Option<Vec<u8>>,
-    pub(crate) saved_curves: ayatsuri_import::SavedCurves,
-    /// Folder identifiers in the source project. The editor-only group for
-    /// loose parameters has an empty identifier.
-    pub(crate) cmo3_folders: Vec<(String, String)>,
+    /// Original export data is derived from the verified Cubism document,
+    /// never inferred from the editable pages of a reopened .aom.
+    pub(crate) cmo3_cache: std::sync::OnceLock<Cmo3Cache>,
     /// What the Cubism project this model came from said that the model
     /// has no place for (locks, parameter descriptions): a .cmo3 export
     /// gives it back.
@@ -290,8 +287,49 @@ fn pad(mut names: Vec<String>, n: usize) -> Vec<String> {
     names
 }
 
-/// The first `{prefix}{n}` id not in `taken`, which then holds it.
-fn free_id(prefix: &str, taken: &mut std::collections::HashSet<String>) -> String {
+/// Immutable export inputs kept outside the editable model and its history.
+pub(crate) struct Cmo3Cache {
+    pub atlas: Option<Vec<(usize, u64)>>,
+    pub physics: Option<Vec<u8>>,
+    pub curves: ayatsuri_import::SavedCurves,
+    pub folders: Vec<(String, String)>,
+}
+
+impl Cmo3Cache {
+    fn take(out: &mut ayatsuri_import::Cmo3) -> Self {
+        let atlas = out.used_saved_atlas.then(|| {
+            out.imported.textures.iter().map(|p| (p.len(), ayatsuri_import::cmo3_hash(p))).collect()
+        });
+        let physics = out.imported.model.physics.as_ref().map(ayatsuri_import::to_physics3);
+        let curves = std::mem::take(&mut out.saved_curves);
+        // Match the palette built by from_parts, including its trailing
+        // group for parameters that do not belong to a Cubism folder.
+        let mut grouped = vec![false; out.imported.model.parameters.len()];
+        let mut folders = Vec::new();
+        for (i, (name, members)) in out.param_groups.iter().enumerate() {
+            let mut any = false;
+            for &p in members {
+                if let Some(flag) = grouped.get_mut(p as usize) {
+                    *flag = true;
+                    any = true;
+                }
+            }
+            if any {
+                let fallback = format!("ParamGroup{i}");
+                let id = out.folder_ids.get(name).cloned().unwrap_or_else(|| fallback.clone());
+                folders.push((if name.is_empty() { fallback } else { name.clone() }, id));
+            }
+        }
+        if grouped.contains(&false) {
+            let name = if folders.is_empty() { "" } else { "Other" };
+            folders.push((name.to_owned(), String::new()));
+        }
+        Self { atlas, physics, curves, folders }
+    }
+}
+
+/// Allocate the first unused numbered ID and add it to the set.
+pub(crate) fn free_id(prefix: &str, taken: &mut std::collections::HashSet<String>) -> String {
     let mut n = 0usize;
     loop {
         let id = format!("{prefix}{n}");
@@ -892,6 +930,35 @@ impl Session {
         slot.as_ref()
     }
 
+    /// Opening a native project must work offline without following a path
+    /// embedded in it. Only a requested source-based export reads the file.
+    pub(crate) fn verified_cmo3(&self) -> Result<Vec<u8>, String> {
+        let (path, size, hash) = self.cmo3_source.as_ref().ok_or("Missing .cmo3 source")?;
+        if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("cmo3")) {
+            return Err("Expected a .cmo3 source project".into());
+        }
+        #[cfg(windows)]
+        if let Some(std::path::Component::Prefix(p)) = path.components().next()
+            && !matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+        {
+            return Err("Select a local .cmo3 source project".into());
+        }
+        let changed = || crate::i18n::tr("The source project changed after import.").to_string();
+        let error = |e| format!("{}: {e}", path.display());
+        let file = std::fs::File::open(path).map_err(error)?;
+        let meta = file.metadata().map_err(error)?;
+        if !meta.is_file() || meta.len() != *size {
+            return Err(changed());
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(size.saturating_add(1)).read_to_end(&mut bytes).map_err(error)?;
+        if bytes.len() as u64 != *size || ayatsuri_import::cmo3_hash(&bytes) != *hash {
+            return Err(changed());
+        }
+        Ok(bytes)
+    }
+
     /// A Cubism Editor project becomes a model with everything the project
     /// had: art, meshes, parts, deformers, parameters in their folders,
     /// keyforms, physics and clipping. It starts unsaved, as a paint
@@ -902,8 +969,9 @@ impl Session {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "model".into());
-        let out = ayatsuri_import::from_cmo3(&bytes, &name)
+        let mut out = ayatsuri_import::from_cmo3(&bytes, &name)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let cache = Cmo3Cache::take(&mut out);
         let (within, checked) = out.within;
         info!(
             "cmo3: {} meshes, {} deformers, {} parameters in {} folders, {} physics groups; {within}/{checked} meshes on their edit points at rest",
@@ -968,21 +1036,7 @@ impl Session {
         s.cmo3_source =
             Some((path.to_path_buf(), bytes.len() as u64, ayatsuri_import::cmo3_hash(&bytes)));
         s.model_groups = out.effect_groups;
-        s.saved_curves = out.saved_curves;
-        s.imported_physics = s.puppet.model().physics.as_ref().map(ayatsuri_import::to_physics3);
-        for (i, group) in s.groups.iter().enumerate() {
-            let id = if i >= out.param_groups.len() {
-                String::new()
-            } else {
-                out.folder_ids.get(&group.name).cloned().unwrap_or_else(|| format!("ParamGroup{i}"))
-            };
-            s.cmo3_folders.push((group.name.clone(), id));
-        }
-        if out.used_saved_atlas {
-            s.cached_atlas = Some(
-                s.texture_pngs.iter().map(|p| (p.len(), ayatsuri_import::cmo3_hash(p))).collect(),
-            );
-        }
+        s.cmo3_cache = cache.into();
         s.cubism_keep = keep;
         let [meshes, parts, deformers] = &hidden;
         s.hide(meshes, parts, deformers);
@@ -1040,9 +1094,6 @@ impl Session {
         model: Model,
         pngs: Vec<Vec<u8>>,
     ) -> Result<(), String> {
-        // pasted meshes are not all at the end (each copy draws just over
-        // its original): names, eyes and art boxes follow the meshes by id
-        self.follow_mesh_ids(&model);
         self.swap_in(ctx, model, pngs)?;
         let m = self.puppet.model();
         let (meshes, params) = (m.art_meshes.len(), m.parameters.len());
@@ -1053,12 +1104,21 @@ impl Session {
         Ok(())
     }
 
-    fn swap_in(&mut self, ctx: &Context, model: Model, pngs: Vec<Vec<u8>>) -> Result<(), String> {
+    fn swap_in(
+        &mut self,
+        ctx: &Context,
+        mut model: Model,
+        pngs: Vec<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.protect_new_mesh_ids(&mut model)?;
         let before = self.puppet.model().clone();
         let tex_names = (0..pngs.len()).map(|i| format!("texture_{i:02}")).collect();
         let source =
             self.aom_path.clone().unwrap_or_else(|| PathBuf::from(format!("{}.aom", self.name)));
         let next = Self::from_parts(ctx, self.name.clone(), model, pngs, tex_names, None, &source)?;
+        // A paste can put each copy just above its original. Follow IDs
+        // only after all the incoming pages have decoded successfully.
+        self.follow_mesh_ids(next.puppet.model())?;
         let old = std::mem::replace(self, next);
         self.deformer_names =
             follow_deformer_names(&old.deformer_names, &before, self.puppet.model());
@@ -1101,6 +1161,12 @@ impl Session {
         self.layer_pages = old.layer_pages;
         self.layer_pages.resize(self.texture_pngs.len(), false);
         self.art_by_page = old.art_by_page;
+        self.mesh_ids = old.mesh_ids;
+        self.cmo3_source = old.cmo3_source;
+        self.cmo3_cache = old.cmo3_cache;
+        self.cubism_keep = old.cubism_keep;
+        self.mesh_colors = old.mesh_colors;
+        self.solo = old.solo;
         self.bezier_nets = old.bezier_nets;
         self.deformer_shown =
             follow_deformers(&old.deformer_shown, &before, self.puppet.model(), true);
@@ -1140,6 +1206,7 @@ impl Session {
         let added_meshes = imported.model.art_meshes.len();
         let added_parts = imported.model.parts.len();
         merge_paint(&mut model, imported.model, self.texture_pngs.len() as u32);
+        self.protect_new_mesh_ids(&mut model)?;
 
         let mut pngs = self.texture_pngs.clone();
         pngs.extend(imported.textures);
@@ -1213,6 +1280,12 @@ impl Session {
         self.layer_pages.resize(old.texture_pngs.len(), false);
         self.layer_pages.resize(self.texture_pngs.len(), true);
         self.art_by_page = old.art_by_page;
+        self.mesh_ids = old.mesh_ids;
+        self.cmo3_source = old.cmo3_source;
+        self.cmo3_cache = old.cmo3_cache;
+        self.cubism_keep = old.cubism_keep;
+        self.mesh_colors = old.mesh_colors;
+        self.solo = old.solo;
         self.bezier_nets = old.bezier_nets;
         self.deformer_shown = old.deformer_shown;
         self.departed = old.departed;
@@ -1284,6 +1357,7 @@ impl Session {
             s.cmo3_source =
                 d.cmo3_source.as_ref().map(|(p, len, hash)| (PathBuf::from(p), *len, *hash));
             s.cubism_keep = d.cubism.clone();
+            s.mesh_ids = ayatsuri_core::mesh_ids::MeshIdMap::new(d.mesh_id_changes.clone())?;
             let index_of: HashMap<&str, usize> = s
                 .puppet
                 .model()
@@ -1680,6 +1754,7 @@ impl Session {
             mesh_shown: vec![true; n_meshes],
             solo: None,
             mesh_colors: Default::default(),
+            mesh_ids: Default::default(),
             departed: HashMap::new(),
             parts_departed: HashMap::new(),
             bones_departed: HashMap::new(),
@@ -1701,10 +1776,7 @@ impl Session {
             art_by_page: HashMap::new(),
             bezier_nets: HashMap::new(),
             cmo3_source: None,
-            cached_atlas: None,
-            imported_physics: None,
-            saved_curves: Default::default(),
-            cmo3_folders: Vec::new(),
+            cmo3_cache: Default::default(),
             cubism_keep: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1918,7 +1990,7 @@ impl Session {
     pub fn edit(&mut self, f: impl FnOnce(&mut Model) -> bool) -> bool {
         let before = self.puppet.model().clone();
         let mut after = before.clone();
-        if !f(&mut after) {
+        if !f(&mut after) || !self.track_mesh_edit(&mut after) {
             return false;
         }
         log_edit(&before, &after);
@@ -1941,7 +2013,7 @@ impl Session {
 
     pub fn amend(&mut self, f: impl FnOnce(&mut Model) -> bool) -> bool {
         let mut after = self.puppet.model().clone();
-        if !f(&mut after) {
+        if !f(&mut after) || !self.track_mesh_edit(&mut after) {
             return false;
         }
         self.rebuild_from(after);
@@ -2008,6 +2080,11 @@ impl Session {
 
     pub fn undo(&mut self) {
         if let Some(previous) = self.undo.pop() {
+            if let Err(reason) = self.follow_mesh_ids(&previous) {
+                self.undo.push(previous);
+                log::warn!("Cannot undo ArtMesh IDs: {reason}");
+                return;
+            }
             self.redo.push(self.puppet.model().clone());
             trim_history(&mut self.redo);
             let was = self.pages_now();
@@ -2020,6 +2097,11 @@ impl Session {
 
     pub fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
+            if let Err(reason) = self.follow_mesh_ids(&next) {
+                self.redo.push(next);
+                log::warn!("Cannot redo ArtMesh IDs: {reason}");
+                return;
+            }
             self.undo.push(self.puppet.model().clone());
             trim_history(&mut self.undo);
             let was = self.pages_now();
@@ -2030,10 +2112,20 @@ impl Session {
         }
     }
 
+    fn track_mesh_edit(&mut self, next: &mut Model) -> bool {
+        if let Err(reason) =
+            self.protect_new_mesh_ids(next).and_then(|()| self.follow_mesh_ids(next))
+        {
+            log::warn!("Cannot track ArtMesh IDs: {reason}");
+            return false;
+        }
+        true
+    }
+
     /// Names, visibility and reset shapes sit beside the model, one per
     /// mesh. When an edit (or its undo) adds or removes meshes, carry them
     /// over by mesh id so each stays with its own mesh.
-    fn follow_mesh_ids(&mut self, next: &Model) {
+    fn follow_mesh_ids(&mut self, next: &Model) -> Result<(), String> {
         let now = &self.puppet.model().art_meshes;
         // the same meshes in the same places, at most some given new IDs
         // (Rename, and its undo): each stays where it is
@@ -2045,7 +2137,16 @@ impl Session {
         if now.len() == next.art_meshes.len()
             && now.iter().zip(&next.art_meshes).all(|(a, b)| renamed(a, b))
         {
-            return;
+            if now.iter().zip(&next.art_meshes).any(|(a, b)| a.id != b.id) {
+                let rows = now
+                    .iter()
+                    .zip(&next.art_meshes)
+                    .filter(|(a, b)| a.id != b.id)
+                    .map(|(a, b)| (a.id.clone(), b.id.clone()));
+                let ids = self.mesh_ids.history_step(rows)?;
+                self.follow_mesh_renames(&ids)?;
+            }
+            return Ok(());
         }
         for (i, m) in now.iter().enumerate() {
             let extras = (
@@ -2075,6 +2176,7 @@ impl Session {
         self.mesh_names = names;
         self.mesh_shown = shown;
         self.original_meshes = originals;
+        Ok(())
     }
 
     /// Part names and eyes beside an edited model, as `follow_mesh_ids` does
@@ -2109,7 +2211,6 @@ impl Session {
             (0..self.puppet.model().parameters.len()).map(|i| self.puppet.value(i)).collect();
         self.param_keys = keys_of(&model);
         self.param_curve_points = curve_points_of(&model);
-        self.follow_mesh_ids(&model);
         let part_from = self.follow_part_ids(&model);
         self.deformer_names =
             follow_deformer_names(&self.deformer_names, self.puppet.model(), &model);
@@ -2298,6 +2399,7 @@ impl Session {
                 hidden_parts: hidden_indices(&self.part_shown),
                 hidden_deformers: hidden_indices(&self.deformer_shown),
                 cubism: self.cubism_keep.clone(),
+                mesh_id_changes: self.mesh_ids.rows(),
                 cmo3_source: self
                     .cmo3_source
                     .as_ref()
@@ -2952,6 +3054,142 @@ mod import_paint_tests {
         let xs = m.art_meshes[mesh].positions.chunks(2).map(|p| p[0]).fold(f32::MAX, f32::min);
         let ys = m.art_meshes[mesh].positions.chunks(2).map(|p| p[1]).fold(f32::MAX, f32::min);
         (xs * c.pixels_per_unit + c.origin_x, ys * c.pixels_per_unit + c.origin_y)
+    }
+
+    #[test]
+    fn mesh_ids_follow_undo_scenes_and_saved_projects() {
+        check_id_history(false);
+    }
+
+    #[test]
+    fn legacy_mesh_ids_undo_and_redo_with_project_state() {
+        check_id_history(true);
+    }
+
+    fn check_id_history(legacy: bool) {
+        use ayatsuri_core::mesh_ids::MeshIdMap;
+        use ayatsuri_format::paramctrl::{CtrlPoint, ParamController};
+        let ctx = Context::default();
+        let mut s = Session::create(&ctx, "ids".into(), String::new(), Model::new()).unwrap();
+        let art = ayatsuri_import::from_layers(&doc(
+            120,
+            100,
+            &[("앞머리", "", 10, 20, 20), ("리본", "", 50, 20, 20)],
+        ))
+        .unwrap();
+        s.add_imported(&ctx, art, Path::new("art.psd")).unwrap();
+        if legacy {
+            let mut payload = s.payload();
+            payload.model.art_meshes[0].id = "Hair Front".into();
+            let path =
+                std::env::temp_dir().join(format!("ay-legacy-id-{}.aom", std::process::id()));
+            std::fs::write(&path, ayatsuri_format::write(&payload).unwrap()).unwrap();
+            s = Session::load(&ctx, &path).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+        let before = s.puppet.model().art_meshes[0].id.clone();
+        let other = s.puppet.model().art_meshes[1].id.clone();
+        let names = s.mesh_names.clone();
+        s.solo = Some([before.clone()].into_iter().collect());
+        s.mesh_colors.insert(before.clone(), [1, 2, 3]);
+        s.cubism_keep.locked_meshes.push(before.clone());
+        s.model_groups = Some(vec![
+            ("ArtMesh".into(), "G".into(), vec![before.clone()]),
+            ("Parameter".into(), "G".into(), vec![before.clone()]),
+        ]);
+        let point = CtrlPoint { mesh: before.clone(), ..Default::default() };
+        s.animations.push(ayatsuri_format::Animation {
+            controllers: vec![ParamController {
+                id: before.clone(),
+                start: point.clone(),
+                end: Some(point),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        s.stash_art();
+        let depth = s.undo_depth();
+        let map = MeshIdMap::new([(before.clone(), "Fringe".into())]).unwrap();
+        let verify = |s: &Session, id: &str| {
+            assert_eq!(s.mesh_names, names);
+            assert_eq!(s.puppet.model().art_meshes[0].id, id);
+            assert_eq!(s.mesh_colors.get(id), Some(&[1, 2, 3]));
+            assert_eq!(s.cubism_keep.locked_meshes, [id]);
+            assert_eq!(s.model_groups.as_ref().unwrap()[0].2, [id]);
+            assert_eq!(s.model_groups.as_ref().unwrap()[1].2[0], before);
+            let c = &s.animations[0].controllers[0];
+            assert_eq!(c.id, before);
+            assert!(c.points().all(|p| p.mesh == id));
+        };
+        assert!(s.change_mesh_id(0, &other).is_err());
+        assert_eq!(s.undo_depth(), depth);
+        verify(&s, &before);
+        let stats = s.change_mesh_ids(&map).unwrap();
+        assert_eq!((stats.meshes, stats.poses, stats.renders), (2, 10, 3));
+        assert_eq!(s.undo_depth(), depth + 1);
+        assert!(s.solo.as_ref().unwrap().contains("Fringe"));
+        assert!(s.art_by_page.keys().any(|(key, _)| key == "Fringe"));
+        verify(&s, "Fringe");
+        assert!(s.change_mesh_id(1, &before).is_err());
+        s.undo();
+        verify(&s, &before);
+        assert!(s.mesh_ids.is_empty());
+        assert!(s.solo.as_ref().unwrap().contains(&before));
+        assert!(s.art_by_page.keys().any(|(key, _)| key == &before));
+        assert!(s.validate_mesh_ids(&map).is_ok());
+        s.redo();
+        verify(&s, "Fringe");
+        assert_eq!(s.mesh_ids, map);
+        let path =
+            std::env::temp_dir().join(format!("ay-mesh-ids-{legacy}-{}.aom", std::process::id()));
+        s.save_aom(&path).unwrap();
+        let back = Session::load(&ctx, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        verify(&back, "Fringe");
+        assert_eq!(back.mesh_ids, map);
+        let mut deleted = s.puppet.model().clone();
+        deleted.art_meshes.remove(0);
+        assert_eq!(s.apply_source_curves(&mut deleted).unwrap(), 0);
+    }
+
+    #[test]
+    fn imported_and_inserted_meshes_do_not_steal_the_source_id() {
+        let ctx = Context::default();
+        let mut s = Session::create(&ctx, "ids".into(), String::new(), Model::new()).unwrap();
+        let layer =
+            || ayatsuri_import::from_layers(&doc(120, 100, &[("Layer", "", 10, 20, 20)])).unwrap();
+        let add = |s: &mut Session| s.add_imported(&ctx, layer(), Path::new("layer.psd")).unwrap();
+        add(&mut s);
+        let source = s.puppet.model().art_meshes[0].id.clone();
+        s.change_mesh_id(0, "Hair").unwrap();
+        s.cubism_keep.locked_meshes.push("Hair".into());
+        add(&mut s);
+        let check = |s: &Session| {
+            let mut model = s.puppet.model().clone();
+            assert_eq!(model.art_meshes.len(), 2);
+            assert_eq!(model.art_meshes[0].id, "Hair");
+            assert_ne!(model.art_meshes[1].id, source);
+            assert_eq!(s.cubism_keep.locked_meshes, ["Hair"]);
+            s.mesh_ids.inverse().apply(&mut model).unwrap();
+            assert_eq!(model.art_meshes[0].id, source);
+        };
+        check(&s);
+        s.undo();
+        s.redo();
+        check(&s);
+        s.undo();
+        assert!(s.edit(|m| {
+            let mut copy = m.art_meshes[0].clone();
+            copy.id.clone_from(&source);
+            ayatsuri_core::edit::insert_art_mesh(m, copy, Some(Default::default()), None);
+            true
+        }));
+        check(&s);
+        assert_eq!(s.puppet.model().art_paths[0].mesh, s.puppet.model().art_meshes[1].id);
+        s.undo();
+        s.undo();
+        assert!(s.mesh_ids.is_empty());
+        assert_eq!(s.puppet.model().art_meshes[0].id, source);
     }
 
     #[test]

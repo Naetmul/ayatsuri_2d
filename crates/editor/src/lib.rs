@@ -29,6 +29,7 @@ pub(crate) mod i18n;
 mod inherit_export;
 pub mod logging;
 mod mesh_clip;
+pub mod mesh_ids;
 mod mixer;
 mod model_diff;
 mod panels;

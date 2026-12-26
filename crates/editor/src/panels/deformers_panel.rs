@@ -1101,11 +1101,11 @@ impl EditorUi {
                 }
             };
             let renamed = same_id
-                || s.edit(|m| match target {
-                    Sel::Mesh(i) => ayatsuri_core::edit::rename_art_mesh(m, i, &id),
-                    Sel::Part(i) => ayatsuri_core::edit::rename_part(m, i, &id),
-                    _ => ayatsuri_core::edit::rename_deformer(m, i, &id),
-                });
+                || match target {
+                    Sel::Mesh(i) => s.change_mesh_id(i, &id).is_ok(),
+                    Sel::Part(i) => s.edit(|m| ayatsuri_core::edit::rename_part(m, i, &id)),
+                    _ => s.edit(|m| ayatsuri_core::edit::rename_deformer(m, i, &id)),
+                };
             if !renamed {
                 log::warn!("{kind} {i}: the ID {id:?} is empty or already used");
                 if let Some(r) = &mut self.def_rename {

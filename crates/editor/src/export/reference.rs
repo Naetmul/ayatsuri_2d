@@ -193,9 +193,14 @@ impl Reference {
             let bytes = load(rel, ".png")?;
             let slot = *slots.get(&(index as u32)).ok_or("Unmatched atlas")? as usize;
             let input = pngs.get(slot).ok_or("Missing texture slot")?;
-            let from_project = session.cached_atlas.as_ref().and_then(|c| c.get(slot)).is_some_and(
-                |&(len, hash)| len == input.len() && ayatsuri_import::cmo3_hash(input) == hash,
-            );
+            let from_project = session
+                .cmo3_cache
+                .get()
+                .and_then(|c| c.atlas.as_ref())
+                .and_then(|c| c.get(slot))
+                .is_some_and(|&(len, hash)| {
+                    len == input.len() && ayatsuri_import::cmo3_hash(input) == hash
+                });
             check_art(input, &bytes, from_project)?;
             refdata.textures.push((rel.to_owned(), bytes));
         }
@@ -250,7 +255,7 @@ impl Reference {
             let current = ayatsuri_import::to_physics3(rig);
             let generated = parse(&current)?;
             if original == generated
-                || (session.imported_physics.as_ref() == Some(&current)
+                || (session.cmo3_cache.get().and_then(|c| c.physics.as_ref()) == Some(&current)
                     && close_physics(&original, &generated, false))
             {
                 refdata.physics = Some(bytes);

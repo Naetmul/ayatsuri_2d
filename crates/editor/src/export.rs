@@ -33,6 +33,14 @@ pub struct Options {
 /// The largest texture side the export writes.
 pub const MAX_EXPORT_TEXTURE: u32 = 49152;
 
+/// Save a copy of the imported project without ever opting into rebuild.
+pub fn save_cmo3_copy(s: &Session, path: &Path) -> Result<usize, String> {
+    if s.cmo3_source.is_none() {
+        return Err("Open the original .cmo3 project first".into());
+    }
+    cmo3::save(s, path, &s.name, ayatsuri_import::Cmo3Editor::Latest, false)
+}
+
 /// A page as export writes it: the clear pixels take the colour of the
 /// nearest art (alpha stays 0), then, with `side`, its longer side `side`
 /// pixels, its shape kept. Runtimes filter the texture without
@@ -171,11 +179,13 @@ fn tidy_previous(dir: &Path, files: &[PathBuf]) {
 /// The files an export writes, worked out from the session (`prepare`) and
 /// written apart from it (`Job::run`), so the slow part, the texture pages,
 /// can run on its own thread while the editor keeps drawing.
+#[derive(PartialEq, Eq)]
 pub struct Job {
     files: Vec<(PathBuf, Out)>,
     exclusive: bool,
 }
 
+#[derive(PartialEq, Eq)]
 enum Out {
     Bytes(Vec<u8>),
     /// A texture page as stored, and the size it goes out at.
@@ -254,7 +264,7 @@ pub fn prepare_with_reference(
     // pages no mesh draws from (kept for undo while the model is open)
     // stay behind
     let mut base = s.puppet.model().clone();
-    let saved = s.saved_curves.apply(&mut base);
+    let saved = s.apply_source_curves(&mut base)?;
     if saved != 0 {
         log::info!("export: preserved project interpolation samples on {saved} targets");
     }
@@ -328,6 +338,7 @@ pub fn prepare_with_reference(
     }
 
     // display info, so other editors show the names riggers gave things
+    let folders = s.cmo3_cache.get().map_or(&[][..], |c| c.folders.as_slice());
     let mut used = std::collections::HashSet::new();
     let group_ids: Vec<String> = s
         .groups
@@ -337,7 +348,7 @@ pub fn prepare_with_reference(
             if g.name.is_empty() {
                 return String::new();
             }
-            if let Some((_, id)) = s.cmo3_folders.get(i).filter(|(n, _)| n == &g.name)
+            if let Some((_, id)) = folders.get(i).filter(|(n, _)| n == &g.name)
                 && (id.is_empty() || used.insert(id.clone()))
             {
                 return id.clone();
@@ -345,7 +356,7 @@ pub fn prepare_with_reference(
             let mut j = i;
             loop {
                 let id = format!("ParamGroup{j}");
-                if !s.cmo3_folders.iter().any(|(_, orig)| orig == &id) && used.insert(id.clone()) {
+                if !folders.iter().any(|(_, orig)| orig == &id) && used.insert(id.clone()) {
                     return id;
                 }
                 j += 1;

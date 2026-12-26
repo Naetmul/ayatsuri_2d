@@ -399,6 +399,9 @@ pub struct DisplayInfo {
     /// What a Cubism Editor project says that the model has no place for,
     /// so a .cmo3 export gives it back. Empty in models made here.
     pub cubism: CubismKeep,
+    /// Original and current ArtMesh IDs, relative to the imported document.
+    /// Appended so older .aom files load with an empty mapping.
+    pub mesh_id_changes: Vec<(String, String)>,
 }
 
 /// Cubism Editor data a model does not hold, by the ID of what it is
