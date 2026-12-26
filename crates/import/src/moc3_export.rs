@@ -272,11 +272,19 @@ fn ids(names: &[String]) -> Vec<u8> {
     out
 }
 
-/// The shared binding machinery: parameter bindings grouped per parameter,
-/// keyform bindings deduped across objects, all four pools at once.
-/// A blend shape parameter's key table: its index and keys.
-fn table_of(tables: &[(u32, Vec<f32>)], param: u32) -> Option<(usize, &[f32])> {
-    let t = tables.iter().position(|(p, _)| *p == param)?;
+/// One parameter can drive several objects with different sampling grids.
+/// Cubism stores one table per distinct grid, grouped by parameter.
+fn shape_grid(shape: &BlendShape) -> Vec<f32> {
+    let mut grid = shape.keys.clone();
+    grid.push(0.);
+    grid.sort_by(f32::total_cmp);
+    grid.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    grid
+}
+
+fn table_of<'a>(tables: &'a [(u32, Vec<f32>)], shape: &BlendShape) -> Option<(usize, &'a [f32])> {
+    let grid = shape_grid(shape);
+    let t = tables.iter().position(|(p, k)| *p == shape.parameter && *k == grid)?;
     tables.get(t).map(|(_, k)| (t, k.as_slice()))
 }
 
@@ -376,6 +384,8 @@ struct Limits {
     weights: Vec<f32>,
 }
 
+/// The shared binding machinery: parameter bindings grouped per parameter,
+/// keyform bindings deduped across objects, all four pools at once.
 #[derive(Default)]
 struct Bindings {
     keys: Vec<f32>,
@@ -572,21 +582,12 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
             .filter(|_| more_shapes_on);
         for shape in model.art_meshes.iter().flat_map(|m| &m.blend_shapes).chain(warps).chain(later)
         {
-            let at = match bs_tables.iter().position(|(p, _)| *p == shape.parameter) {
-                Some(at) => at,
-                None => {
-                    bs_tables.push((shape.parameter, vec![0.0]));
-                    bs_tables.len() - 1
-                }
-            };
-            if let Some((_, keys)) = bs_tables.get_mut(at) {
-                keys.extend_from_slice(&shape.keys);
+            let grid = shape_grid(shape);
+            if !bs_tables.iter().any(|(p, keys)| *p == shape.parameter && *keys == grid) {
+                bs_tables.push((shape.parameter, grid));
             }
         }
-        for (_, keys) in &mut bs_tables {
-            keys.sort_by(f32::total_cmp);
-            keys.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-        }
+        bs_tables.sort_by_key(|(p, _)| *p);
     }
     // every kind's shape bindings and their weight limits, in one list
     let mut st = ShapeTables::default();
@@ -628,7 +629,7 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
             let base = base_of(Target::Part(i), Channel::DrawOrder, &what)?;
             let first = st.bindings.len() as i32;
             for shape in &p.blend_shapes {
-                let Some((t, keys)) = table_of(&bs_tables, shape.parameter) else { continue };
+                let Some((t, keys)) = table_of(&bs_tables, shape) else { continue };
                 let off = pool58.len() as i32;
                 for d in shape_deltas(shape, Channel::DrawOrder, &base, keys) {
                     pool58.push(d.first().copied().unwrap_or(0.0));
@@ -772,7 +773,7 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
         let what = format!("deformer {di}");
         let first = st.bindings.len() as i32;
         for shape in &d.blend_shapes {
-            let Some((t, keys)) = table_of(&bs_tables, shape.parameter) else { continue };
+            let Some((t, keys)) = table_of(&bs_tables, shape) else { continue };
             let deltas = |c: Channel| -> Result<Vec<Vec<f32>>, ImportError> {
                 Ok(shape_deltas(shape, c, &base_of(target, c, &what)?, keys))
             };
@@ -943,7 +944,7 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
             if shape.positions.len() != shape.keys.len().saturating_mul(len) {
                 return Err(err(format!("{what}: blend shape points disagree with its vertices")));
             }
-            let Some((t, keys)) = table_of(&bs_tables, shape.parameter) else { continue };
+            let Some((t, keys)) = table_of(&bs_tables, shape) else { continue };
             let deltas = |c: Channel| -> Result<Vec<Vec<f32>>, ImportError> {
                 Ok(shape_deltas(shape, c, &base_of(target, c, &what)?, keys))
             };
@@ -1083,7 +1084,7 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
                 .blend_shapes
                 .iter()
                 .filter(|s| !s.opacities.is_empty())
-                .filter_map(|s| Some((s, table_of(&bs_tables, s.parameter)?)))
+                .filter_map(|s| Some((s, table_of(&bs_tables, s)?)))
                 .collect();
             if shaped.is_empty() {
                 continue;
@@ -1139,7 +1140,7 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
             })?;
         let first = st.bindings.len() as i32;
         for shape in &g.blend_shapes {
-            let Some((t, keys)) = table_of(&bs_tables, shape.parameter) else { continue };
+            let Some((t, keys)) = table_of(&bs_tables, shape) else { continue };
             let off = g_intens.len() as i32;
             for d in shape_deltas(shape, Channel::Intensity, &base, keys) {
                 g_intens.push(d.first().copied().unwrap_or(0.0));
@@ -1210,7 +1211,7 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
         // pool, which is what the extension tables point at in real files
         let mut ext_begin = Vec::with_capacity(n_params);
         let mut ext_count = Vec::with_capacity(n_params);
-        for (p, meta) in model.parameters.iter().enumerate() {
+        for p in 0..n_params {
             let mut all: Vec<f32> = Vec::new();
             let mut see = |b: &Binding| {
                 for a in &b.axes {
@@ -1231,13 +1232,11 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
             for x in &model.glues {
                 see(&x.binding);
             }
-            if let Some((_, keys)) = bs_tables.iter().find(|(q, _)| *q as usize == p) {
+            for (_, keys) in bs_tables.iter().filter(|(q, _)| *q as usize == p) {
                 all.extend_from_slice(keys);
             }
-            if all.is_empty() {
-                all.push(meta.min);
-                all.push(meta.max);
-            }
+            // A range alone (e.g. a tracking or physics input) is not a
+            // pair of authored keyforms. Leave genuinely unbound lists empty.
             all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
             all.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
             ext_begin.push(bind.keys.len() as i32);
@@ -1301,7 +1300,11 @@ pub fn to_moc3(model: &Model, version: ExportVersion) -> Result<Vec<u8>, ImportE
         );
         sect.insert(
             116,
-            i32s(&(0..n_params).map(|p| table_of(p).map_or(0, |_| 1)).collect::<Vec<_>>()),
+            i32s(
+                &(0..n_params)
+                    .map(|p| bs_tables.iter().filter(|(q, _)| *q as usize == p).count() as i32)
+                    .collect::<Vec<_>>(),
+            ),
         );
         if !bs_tables.is_empty() {
             let (mut kb, mut kn, mut base) = (Vec::new(), Vec::new(), Vec::new());
@@ -2017,6 +2020,19 @@ mod tests {
                 "{v:?}"
             );
         }
+        // Two meshes share a parameter, one sampling an extra midpoint.
+        // Neither table should be expanded or collapsed to match the other.
+        let mut mixed = model.clone();
+        let mut extra = mixed.art_meshes[0].clone();
+        extra.id = "Cheek".to_string();
+        extra.blend_shapes[0].keys.push(0.5);
+        extra.blend_shapes[0].positions.extend([0., 1.5, 1., 0., 0., 1.]);
+        mixed.art_meshes.push(extra);
+        let mixed_bytes = to_moc3(&mixed, ExportVersion::V5_00).unwrap();
+        let read = crate::moc3::from_moc3(&mixed_bytes).unwrap();
+        assert_eq!(read.art_meshes[0].blend_shapes[0].keys, vec![-1., 1.]);
+        assert_eq!(read.art_meshes[1].blend_shapes[0].keys, vec![-1., 0.5, 1.]);
+        assert_eq!(read.art_meshes[1].blend_shapes[0].positions[7], 1.5);
         // 4.0 has no blend shapes: the shape goes, and the export says so
         let back = crate::moc3::from_moc3(&to_moc3(&model, ExportVersion::V4_00).unwrap()).unwrap();
         assert!(back.art_meshes[0].blend_shapes.is_empty());
