@@ -158,7 +158,7 @@ pub fn from_kra(bytes: &[u8]) -> Result<Imported, ImportError> {
 #[cfg(feature = "documents")]
 pub use cmo3::{
     Cmo3, Cmo3Editing, Cmo3Editor, Cmo3Export, Patched, SavedCurves, cmo3_hash, from_cmo3, to_cmo3,
-    to_cmo3_for, to_cmo3_onto,
+    to_cmo3_for, to_cmo3_onto, to_cmo3_onto_with_ids,
 };
 pub use exp3::{from_exp3, to_exp3};
 pub use moc3::from_moc3;

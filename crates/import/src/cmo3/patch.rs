@@ -376,6 +376,55 @@ fn tag_of(model: &Model, deformer: usize) -> &'static str {
     }
 }
 
+/// Apply only explicit ID changes to the input graph first. The usual
+/// preservation checks then see the new IDs in both models, so editing a
+/// name cannot enable a reordering, replacement or unverified mask copy.
+pub fn to_cmo3_onto_with_ids(
+    x: &Cmo3Export,
+    editor: Cmo3Editor,
+    source: &[u8],
+    ids: &ayatsuri_core::mesh_ids::MeshIdMap,
+) -> Result<Patched, ImportError> {
+    if ids.is_empty() {
+        return to_cmo3_onto(x, editor, source);
+    }
+    if let Err(reason) = ids.inverse().validate(x.model) {
+        return Ok(Patched::Rebuild(reason));
+    }
+    let project = Cmo3Model::read(source).map_err(|e| ImportError::Export(e.to_string()))?;
+    let Some(root) = project.graph.root.as_ref() else {
+        return Ok(Patched::Rebuild("the project has no model".into()));
+    };
+    let ix = index(root);
+    let mut count = 0;
+    for (old, new) in ids.pairs() {
+        let tag = "CArtMeshSource";
+        if ix.by_id.contains_key(&(tag.into(), new.into())) {
+            return Ok(Patched::Rebuild(format!("mesh ID {new} already exists in the project")));
+        }
+        // A new additive visibility layer is handled by the ordinary
+        // copy path. It has no object to rename in the source file.
+        if !ix.by_id.contains_key(&(tag.into(), old.into())) {
+            continue;
+        }
+        let mesh = duplicate::find(&ix, tag, old).map_err(ImportError::Export)?;
+        let id = parameters::object(&mesh, "id").map_err(ImportError::Export)?;
+        let guid = parameters::object(&mesh, "guid").map_err(ImportError::Export)?;
+        id.borrow_mut().set_attr("idstr", new);
+        // Avoid overwriting a custom note. GUIDs, layer names and unrelated
+        // object IDs containing a mesh ID are not references to its name.
+        if guid.borrow().attr("note") == Some(old) {
+            guid.borrow_mut().set_attr("note", new);
+        }
+        count += 1;
+    }
+    let renamed = project.write().map_err(|e| ImportError::Export(e.to_string()))?;
+    match to_cmo3_onto(x, editor, &renamed)? {
+        Patched::Done { bytes, changed } => Ok(Patched::Done { bytes, changed: changed + count }),
+        other => Ok(other),
+    }
+}
+
 /// Write `x` onto the project it was imported from.
 pub fn to_cmo3_onto(
     x: &Cmo3Export,

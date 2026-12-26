@@ -15,7 +15,7 @@ mod xml;
 mod xmlw;
 
 pub use build::{Cmo3, SavedCurves};
-pub use patch::{Patched, cmo3_hash, to_cmo3_onto};
+pub use patch::{Patched, cmo3_hash, to_cmo3_onto, to_cmo3_onto_with_ids};
 pub use write::{Cmo3Editing, Cmo3Editor, Cmo3Export, to_cmo3, to_cmo3_for};
 
 /// A project as a rig-ready model, with its display names and folders.
@@ -1228,6 +1228,34 @@ mod tests {
 
     fn patch_project(c: &Cmo3, source: &[u8]) -> Patched {
         to_cmo3_onto(&export_of(c), Cmo3Editor::Latest, source).unwrap()
+    }
+
+    #[test]
+    fn mesh_ids_preserve_project_art_and_still_refuse_other_structural_edits() {
+        use ayatsuri_core::mesh_ids::MeshIdMap;
+        let (source, _) = written(&curved_model());
+        let mut c = from_cmo3(&source, "curve").unwrap();
+        let id = c.imported.model.art_meshes[0].id.clone();
+        let ids = MeshIdMap::new([(id, "FrontHair".into())]).unwrap();
+        let preserve = |c: &Cmo3, ids: &MeshIdMap| {
+            to_cmo3_onto_with_ids(&export_of(c), Cmo3Editor::Latest, &source, ids).unwrap()
+        };
+        assert!(matches!(preserve(&c, &ids), Patched::Rebuild(_)));
+        ids.apply(&mut c.imported.model).unwrap();
+        assert!(matches!(patch_project(&c, &source), Patched::Rebuild(_)));
+        let Patched::Done { bytes, changed: 1 } = preserve(&c, &ids) else {
+            panic!("rename should preserve the project")
+        };
+        let back = from_cmo3(&bytes, "curve").unwrap();
+        assert_eq!(back.imported.mesh_names, c.imported.mesh_names);
+        assert_eq!(back.imported.textures, c.imported.textures);
+        assert_eq!(back.imported.model.art_meshes[0].id, "FrontHair");
+        assert_eq!(
+            serde_json::to_value(back.imported.model.art_meshes).unwrap(),
+            serde_json::to_value(&c.imported.model.art_meshes).unwrap()
+        );
+        c.imported.textures[0].push(1);
+        assert!(matches!(preserve(&c, &ids), Patched::Rebuild(_)));
     }
 
     #[test]
