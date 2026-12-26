@@ -360,7 +360,9 @@ mod tests {
     fn preserve_unedited_coordinate_spelling_without_masking_small_edits() {
         let mut archive = tiny_model().archive;
         let main = archive.entries.iter_mut().find(|e| e.tag == TAG_MAIN_XML).unwrap();
-        let row = r#"<float-array xs.n="positions" count="2">7.4505806E-9 -0.0</float-array>"#;
+        let coordinate = "7.4505806E-9";
+        let row =
+            format!(r#"<float-array xs.n="positions" count="2">{coordinate} -0.0</float-array>"#);
         main.content = std::str::from_utf8(&main.content)
             .unwrap()
             .replace("</CModelSource>", &format!("{row}\r\n</CModelSource>"))
@@ -369,8 +371,8 @@ mod tests {
         let root = model.root().unwrap();
         root.borrow_mut().set_field("name", Value::str("edited"));
         let saved = String::from_utf8(model.render_main_xml().unwrap()).unwrap();
-        assert!(saved.contains(row));
-        let changed = 7.4505806e-9_f32.next_up();
+        assert!(saved.contains(&row));
+        let changed = coordinate.parse::<f32>().unwrap().next_up();
         root.borrow_mut().set_field("positions", Value::FloatArray(vec![changed, 0.0]));
         let again = Cmo3Model::read(&model.write().unwrap()).unwrap();
         let Some(Value::FloatArray(values)) = again.root().unwrap().borrow().lookup("positions")
