@@ -80,6 +80,38 @@ pub(super) fn same_display(a: &Value, b: &Value) -> bool {
     sorted(a.clone()) == sorted(b.clone())
 }
 
+/// A complementary additive pair uses the same artwork twice. Only the
+/// verified partner can supply the new mesh's reference page and UVs. All
+/// original IDs must still appear exactly once, with no other additions.
+fn reference_meshes<'a>(
+    model: &Model,
+    original: &'a Model,
+) -> Result<Vec<&'a ayatsuri_format::model::ArtMesh>, String> {
+    let meshes: HashMap<_, _> = original.art_meshes.iter().map(|m| (&m.id, m)).collect();
+    let ids: HashSet<_> = model.art_meshes.iter().map(|m| &m.id).collect();
+    if meshes.len() != original.art_meshes.len()
+        || ids.len() != model.art_meshes.len()
+        || meshes.keys().any(|id| !ids.contains(id))
+    {
+        return Err("Missing or duplicate reference mesh".into());
+    }
+    model
+        .art_meshes
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            meshes
+                .get(&m.id)
+                .copied()
+                .or_else(|| {
+                    let other = ayatsuri_core::visibility::mask_source(model, i)?;
+                    meshes.get(&model.art_meshes.get(other)?.id).copied()
+                })
+                .ok_or_else(|| format!("Missing mesh {}", m.id))
+        })
+        .collect()
+}
+
 impl Reference {
     pub fn open(
         path: &Path,
@@ -113,14 +145,9 @@ impl Reference {
         {
             return Err("The reference and project have different canvas settings.".into());
         }
-        let meshes: HashMap<_, _> =
-            original.art_meshes.iter().map(|mesh| (&mesh.id, mesh)).collect();
-        if meshes.len() != model.art_meshes.len() {
-            return Err("Reference mesh count differs".into());
-        }
+        let matches = reference_meshes(model, &original)?;
         let mut slots = HashMap::new();
-        for mesh in &mut model.art_meshes {
-            let other = meshes.get(&mesh.id).ok_or_else(|| format!("Missing mesh {}", mesh.id))?;
+        for (mesh, other) in model.art_meshes.iter_mut().zip(matches) {
             if mesh.indices != other.indices
                 || mesh.uvs.len() != other.uvs.len()
                 || mesh
