@@ -26,6 +26,7 @@ pub mod draworder;
 pub mod edit;
 mod ik;
 pub mod keyform;
+pub mod mesh_ids;
 pub mod original;
 pub mod overlap;
 pub mod palette;

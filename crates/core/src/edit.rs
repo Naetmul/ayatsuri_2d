@@ -2214,20 +2214,11 @@ pub fn rename_deformer(model: &mut Model, deformer: usize, id: &str) -> bool {
     }
 }
 
-/// Rename an art mesh's id; refused when another art mesh already has it.
+/// Use the same validation and reference updates as a batch ID change.
 pub fn rename_art_mesh(model: &mut Model, mesh: usize, id: &str) -> bool {
-    let id = id.trim();
-    if id.is_empty() || model.art_meshes.iter().enumerate().any(|(i, m)| i != mesh && m.id == id) {
-        return false;
-    }
-    match model.art_meshes.get_mut(mesh) {
-        Some(m) => {
-            crate::original::rename(&mut model.original_shapes, false, &m.id, id);
-            m.id = id.to_string();
-            true
-        }
-        None => false,
-    }
+    let Some(m) = model.art_meshes.get(mesh) else { return false };
+    let row = (m.id.clone(), id.trim().to_owned());
+    crate::mesh_ids::MeshIdMap::new([row]).and_then(|map| map.apply(model)).is_ok()
 }
 
 /// Rename a part's id; refused when another part already has it.
