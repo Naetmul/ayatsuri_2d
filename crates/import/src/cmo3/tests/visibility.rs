@@ -416,14 +416,95 @@ fn warp_and_rotation_opacity_survive_source_patch() {
 }
 
 #[test]
+fn nested_shadows_reuse_original_samples_and_patch_both_axes_in_one_save() {
+    use visibility::Operation::Create;
+    for shared in [false, true] {
+        let mut imported = curved_model();
+        let mut masks = vec![0u32];
+        for id in ["Other", "Constant", "Shade"] {
+            let mut copy = imported.model.art_meshes[0].clone();
+            copy.id = id.into();
+            if id == "Shade" {
+                copy.masks = masks.clone();
+                copy.flags |= flags::BLEND_MULTIPLICATIVE;
+                copy.opacities = vec![0.15, 0.5, 0.25];
+            } else if id != "Constant" || shared {
+                masks.push(imported.model.art_meshes.len() as u32);
+            }
+            edit::insert_art_mesh(&mut imported.model, copy, None, None);
+            imported.mesh_names.push(id.into());
+        }
+        let (source, _) = written(&imported);
+        let mut c = from_cmo3(&source, "curve").unwrap();
+        let p = parameter(&mut c);
+        let q = edit::create_parameter(&mut c.imported.model, "Second".into(), 0., 0., 1.).unwrap();
+        c.param_names.push("Second".into());
+        for (step, axis) in [p, q].into_iter().enumerate() {
+            let m = &mut c.imported.model;
+            let shade = m.art_meshes.iter().find(|a| a.id == "Shade").unwrap();
+            let target = Target::ArtMesh(shade.masks[step] as usize);
+            let options = Options {
+                show_at_max: step == 1,
+                collapse_from: (step == 0).then_some(1.5),
+                fade_additive: false,
+            };
+            let changes =
+                visibility::bind(m, &[target], axis, Create { options, fade_multiply: true })
+                    .unwrap();
+            for (k, i) in changes.split.into_iter().enumerate() {
+                c.imported.mesh_names.insert(i + k, format!("Shadow {step} {k}"));
+            }
+        }
+        let saved = roundtrip(&c, &source);
+        let mut direct = c.imported.model.clone();
+        let mut reopened = saved.imported.model.clone();
+        let expected = if shared { 7 } else { 6 };
+        assert_eq!(direct.art_meshes.len(), expected);
+        assert_eq!(c.saved_curves.apply(&mut direct), expected);
+        assert_eq!(saved.saved_curves.apply(&mut reopened), expected);
+        assert_eq!(direct.art_meshes.len(), reopened.art_meshes.len());
+        for (a, b) in direct.art_meshes.iter().zip(&reopened.art_meshes) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.masks, b.masks);
+            assert_eq!(a.binding, b.binding);
+            assert_eq!(a.positions, b.positions);
+            assert_eq!(a.opacities, b.opacities);
+            if !a.masks.is_empty() {
+                assert_eq!(a.opacities.len(), 13 * 3 * 2);
+            }
+        }
+        let mut broken = c;
+        let copy = broken
+            .imported
+            .model
+            .art_meshes
+            .iter_mut()
+            .find(|x| !x.masks.is_empty() && x.id != "Shade")
+            .unwrap();
+        copy.opacities[0] += 0.02;
+        assert!(matches!(patch_project(&broken, &source), Patched::Rebuild(_)));
+    }
+}
+
+#[test]
 fn additive_pair_shares_artwork_and_keeps_the_other_mask() {
+    shared_mask_roundtrip(false);
+}
+
+#[test]
+fn multiply_pair_keeps_curved_keys_and_hands_off_at_the_last_full_size_key() {
+    shared_mask_roundtrip(true);
+}
+
+fn shared_mask_roundtrip(multiply: bool) {
     let mut imported = curved_model();
     for id in ["Other", "Glow"] {
         let mut copy = imported.model.art_meshes[0].clone();
         copy.id = id.into();
         if id == "Glow" {
             copy.masks = vec![0, 1];
-            copy.flags |= flags::BLEND_ADDITIVE;
+            copy.flags |=
+                if multiply { flags::BLEND_MULTIPLICATIVE } else { flags::BLEND_ADDITIVE };
             copy.opacities = vec![0.15, 0.5, 0.25];
         }
         edit::insert_art_mesh(&mut imported.model, copy, None, None);
@@ -438,7 +519,14 @@ fn additive_pair_shares_artwork_and_keeps_the_other_mask() {
         &mut c.imported.model,
         &[Target::ArtMesh(mask)],
         p,
-        Options { collapse_from: Some(1.5), fade_additive: true, ..Default::default() },
+        visibility::Operation::Create {
+            options: Options {
+                collapse_from: Some(1.5),
+                fade_additive: !multiply,
+                ..Default::default()
+            },
+            fade_multiply: multiply,
+        },
     )
     .unwrap();
     assert_eq!(changes.split, [effect]);
@@ -462,5 +550,8 @@ fn additive_pair_shares_artwork_and_keeps_the_other_mask() {
     assert_eq!(pair[0].masks, pair[1].masks[1..]);
     for (i, (&a, &b)) in pair[0].opacities.iter().zip(&pair[1].opacities).enumerate() {
         assert!((a + b - pair[1].opacities[i % 13]).abs() < 1e-6);
+        if multiply {
+            assert_eq!(if i < 13 { a } else { b }, 0.);
+        }
     }
 }

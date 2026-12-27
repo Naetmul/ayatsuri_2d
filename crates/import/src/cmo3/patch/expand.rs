@@ -43,6 +43,7 @@ impl Edits {
         if now.art_meshes.len() <= was.art_meshes.len() {
             return Ok(());
         }
+        let sources = visibility::MaskSources::new(now);
         let mut ids: HashSet<_> = was.art_meshes.iter().map(|m| m.id.clone()).collect();
         for (i, m) in now.art_meshes.iter().enumerate() {
             let Some(src) = was.art_meshes.get(i) else {
@@ -51,13 +52,16 @@ impl Edits {
             if m.id == src.id {
                 continue;
             }
-            let original = visibility::mask_source(now, i).and_then(|j| now.art_meshes.get(j));
-            if !original.is_some_and(|a| a.id == src.id)
+            // Every descendant is cloned from the verified original graph.
+            // Multiple copies are inserted in model order before that source.
+            let source =
+                sources.resolve(i, |j| now.art_meshes.get(j).is_some_and(|a| a.id == src.id));
+            if source.is_none()
                 || !ids.insert(m.id.clone())
                 || m.id.trim_matches('_').is_empty()
                 || !m.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
-                return Err(format!("{} is not a matching additive mask copy", m.id));
+                return Err(format!("{} is not a matching light or shadow mask copy", m.id));
             }
             let masks: Vec<_> = m
                 .masks
@@ -228,8 +232,11 @@ impl Edits {
             if m.binding.axes.len() <= old.binding.axes.len() {
                 continue;
             }
-            let growth = Growth::mesh(old, m);
-            edits.extend(was, Target::ArtMesh(i), "CArtMeshSource", &m.id, growth)?;
+            let steps = Growth::mesh_axes(old, m)
+                .ok_or_else(|| format!("the new axis on {} changes existing keys", m.id))?;
+            for growth in steps {
+                edits.extend(was, Target::ArtMesh(i), "CArtMeshSource", &m.id, Some(growth))?;
+            }
             if !was.art_meshes.get(i).is_some_and(|other| json(other) == json(m)) {
                 return Err(format!("{} changed outside its new axis", m.id));
             }

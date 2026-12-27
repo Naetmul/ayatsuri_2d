@@ -132,8 +132,56 @@ impl Grid {
                     return Some(growth);
                 }
             }
+            // Multiply masks finish switching before the geometry shrinks.
+            // Only meshes have draw orders. Never infer this for a warp.
+            if axis.keys.len() == 3 && !self.orders.is_empty() {
+                for retained in [false, true] {
+                    growth.layer = Layer::Handoff { show_at_max, retained };
+                    if self.with_axis(&growth)?.eq(after) {
+                        return Some(growth);
+                    }
+                }
+            }
         }
         None
+    }
+
+    // A later visibility command can split an already shared effect. Undo
+    // the slow axes from the outside in, then replay every channel in the
+    // original order. Never reuse sampled curves after an unrelated edit.
+    fn mesh_growth(&self, after: &Self, mesh: &ArtMesh) -> Option<Vec<Growth>> {
+        let added = after.binding.axes.strip_prefix(self.binding.axes.as_slice())?;
+        if added.len() <= 1 {
+            return self.growth(after).map(|g| vec![g]);
+        }
+        if after.opacity.len() > 65536
+            || after.binding.curves != self.binding.curves
+            || after.binding.keyform_count() != after.opacity.len()
+        {
+            return None;
+        }
+        let mut seen: std::collections::HashSet<_> =
+            self.binding.axes.iter().map(|a| a.parameter).collect();
+        let mut steps = Vec::new();
+        let mut values = after.opacity.as_slice();
+        for axis in added.iter().rev() {
+            if !seen.insert(axis.parameter) || after.binding.curve(axis.parameter).is_some() {
+                return None;
+            }
+            let (layer, old) = visibility::mask_layer(mesh, axis, values, false)
+                .or_else(|| visibility::mask_layer(mesh, axis, values, true))?;
+            steps.push(Growth { axis: axis.clone(), layer });
+            values = old;
+        }
+        if values != self.opacity {
+            return None;
+        }
+        steps.reverse();
+        let mut replay = self.clone();
+        for step in &steps {
+            replay = replay.with_axis(step)?;
+        }
+        (replay == *after).then_some(steps)
     }
 
     fn deformer(d: &Deformer) -> Option<Self> {
@@ -155,20 +203,25 @@ impl Growth {
     pub(in crate::cmo3) fn deformer(before: &Deformer, after: &Deformer) -> Option<Self> {
         Grid::deformer(before)?.growth(&Grid::deformer(after)?)
     }
-    pub(in crate::cmo3) fn mesh(before: &ArtMesh, after: &ArtMesh) -> Option<Self> {
-        Grid::mesh(before).growth(&Grid::mesh(after))
+    pub(in crate::cmo3) fn mesh_axes(before: &ArtMesh, after: &ArtMesh) -> Option<Vec<Self>> {
+        Grid::mesh(before).mesh_growth(&Grid::mesh(after), after)
     }
 }
 
 impl Entry {
-    fn for_export(&self, edited: &Grid) -> Option<Grid> {
+    fn for_export(&self, edited: &Grid, mesh: Option<&ArtMesh>) -> Option<Grid> {
         // A project patch computes each mean in source coordinates. Replay
         // the axis there as well, then round to editor units just once.
-        let mut grid = if edited == &self.original {
-            self.runtime.clone()
-        } else {
-            self.runtime.with_axis(&self.original.growth(edited)?)?
-        };
+        let mut grid = self.runtime.clone();
+        if edited != &self.original {
+            if let Some(m) = mesh {
+                for step in self.original.mesh_growth(edited, m)? {
+                    grid = grid.with_axis(&step)?;
+                }
+            } else {
+                grid = grid.with_axis(&self.original.growth(edited)?)?;
+            }
+        }
         let (space, canvas) = self.source;
         if !matches!(space, Space::Warp) {
             for [x, y] in grid.positions.as_chunks_mut::<2>().0 {
@@ -398,12 +451,21 @@ impl SavedCurves {
         let mut count = 0;
         // A mask split inserts a mesh before the original and shifts all
         // later indices. Confirm the pair before either grid goes dense.
+        let sources = visibility::MaskSources::new(model);
+        let by_id: HashMap<_, _> = self.meshes.iter().map(|e| (&e.id, e)).collect();
         let aliases: HashMap<_, _> = model
             .art_meshes
             .iter()
             .enumerate()
             .filter_map(|(i, m)| {
-                let partner = visibility::mask_source(model, i)?;
+                if by_id.contains_key(&m.id) || self.pixels.contains_key(&m.id) {
+                    return None;
+                }
+                let partner = sources.resolve(i, |j| {
+                    model.art_meshes.get(j).is_some_and(|source| {
+                        by_id.contains_key(&source.id) || self.pixels.contains_key(&source.id)
+                    })
+                })?;
                 Some((m.id.clone(), model.art_meshes.get(partner)?.id.clone()))
             })
             .collect();
@@ -433,7 +495,7 @@ impl SavedCurves {
             if !matches_parent(e, d.parent_deformer) {
                 continue;
             }
-            let Some(r) = Grid::warp(d).and_then(|g| e.for_export(&g)) else { continue };
+            let Some(r) = Grid::warp(d).and_then(|g| e.for_export(&g, None)) else { continue };
             let DeformerKind::Warp(w) = &mut d.kind else { continue };
             d.binding = r.binding;
             w.positions = r.positions;
@@ -442,7 +504,6 @@ impl SavedCurves {
             d.screen = r.screen;
             count += 1;
         }
-        let by_id: HashMap<_, _> = self.meshes.iter().map(|e| (&e.id, e)).collect();
         for m in &mut model.art_meshes {
             let Some(e) =
                 by_id.get(&m.id).or_else(|| aliases.get(&m.id).and_then(|id| by_id.get(id)))
@@ -452,7 +513,7 @@ impl SavedCurves {
             if !matches_parent(e, m.parent_deformer) {
                 continue;
             }
-            let Some(r) = e.for_export(&Grid::mesh(m)) else { continue };
+            let Some(r) = e.for_export(&Grid::mesh(m), Some(m)) else { continue };
             m.binding = r.binding;
             m.positions = r.positions;
             m.opacities = r.opacity;
