@@ -125,13 +125,13 @@ fn bundle_ids(
     let active = active_ids(model, original, ids)?;
     if supplied.is_some() && active.len() != ids.len() {
         let present: HashSet<_> = original.art_meshes.iter().map(|m| m.id.as_str()).collect();
+        let sources = ayatsuri_core::visibility::MaskSources::new(model);
         let generated: HashSet<_> = model
             .art_meshes
             .iter()
             .enumerate()
             .filter(|(index, m)| {
-                !present.contains(m.id.as_str())
-                    && ayatsuri_core::visibility::mask_source(model, *index).is_some()
+                !present.contains(m.id.as_str()) && sources.resolve(*index, |_| true).is_some()
             })
             .map(|(_, m)| m.id.as_str())
             .collect();
@@ -144,7 +144,7 @@ fn bundle_ids(
     Ok(active)
 }
 
-/// A complementary additive pair uses the same artwork twice. Only the
+/// A complementary light or shadow pair uses the same artwork twice. Only the
 /// verified partner can supply the new mesh's reference page and UVs. All
 /// original IDs must still appear exactly once, with no other additions.
 fn reference_meshes<'a>(
@@ -154,6 +154,7 @@ fn reference_meshes<'a>(
 ) -> Result<Vec<&'a ayatsuri_format::model::ArtMesh>, String> {
     let meshes: HashMap<_, _> =
         original.art_meshes.iter().map(|m| (active.resolve(&m.id), m)).collect();
+    let sources = ayatsuri_core::visibility::MaskSources::new(model);
     let ids: HashSet<_> = model.art_meshes.iter().map(|m| m.id.as_str()).collect();
     if meshes.len() != original.art_meshes.len()
         || ids.len() != model.art_meshes.len()
@@ -170,7 +171,9 @@ fn reference_meshes<'a>(
                 .get(m.id.as_str())
                 .copied()
                 .or_else(|| {
-                    let other = ayatsuri_core::visibility::mask_source(model, i)?;
+                    let other = sources.resolve(i, |j| {
+                        model.art_meshes.get(j).is_some_and(|a| meshes.contains_key(a.id.as_str()))
+                    })?;
                     meshes.get(model.art_meshes.get(other)?.id.as_str()).copied()
                 })
                 .ok_or_else(|| format!("Missing mesh {}", m.id))
@@ -445,6 +448,11 @@ mod tests {
 
     #[test]
     fn only_a_verified_complement_can_be_absent_from_the_reference() {
+        check_mask_reference(false);
+        check_mask_reference(true);
+    }
+
+    fn check_mask_reference(multiply: bool) {
         use ayatsuri_core::{
             edit::{Target, create_parameter},
             visibility,
@@ -476,16 +484,21 @@ mod tests {
         .model;
         create_parameter(&mut base, "Fade".into(), 0., 0., 1.).unwrap();
         base.art_meshes[0].masks = vec![1, 2];
-        base.art_meshes[0].flags = ayatsuri_format::model::flags::BLEND_ADDITIVE;
+        use ayatsuri_format::model::flags;
+        base.art_meshes[0].flags =
+            if multiply { flags::BLEND_MULTIPLICATIVE } else { flags::BLEND_ADDITIVE };
         let mut current = base.clone();
         visibility::bind(
             &mut current,
             &[Target::ArtMesh(2)],
             0,
-            visibility::Options {
-                show_at_max: false,
-                collapse_from: Some(0.8),
-                fade_additive: true,
+            visibility::Operation::Create {
+                options: visibility::Options {
+                    show_at_max: false,
+                    collapse_from: Some(0.8),
+                    fade_additive: !multiply,
+                },
+                fade_multiply: multiply,
             },
         )
         .unwrap();
@@ -507,6 +520,29 @@ mod tests {
         let applied = bundle_ids(&current, &already_changed, None, &ids).unwrap();
         assert!(applied.is_empty());
         assert!(reference_meshes(&current, &already_changed, &applied).is_ok());
+        if multiply {
+            let mut twice = current.clone();
+            let second = create_parameter(&mut twice, "OtherFade".into(), 0., 0., 1.).unwrap();
+            let keep = twice.art_meshes[0].masks[0] as usize;
+            visibility::bind(
+                &mut twice,
+                &[Target::ArtMesh(keep)],
+                second,
+                visibility::Operation::Create {
+                    options: visibility::Options { show_at_max: true, ..Default::default() },
+                    fade_multiply: true,
+                },
+            )
+            .unwrap();
+            let after = reference_meshes(&twice, &old, &active).unwrap();
+            assert!(after[..3].iter().all(|m| std::ptr::eq(*m, after[2])));
+            let interim = reference_meshes(&twice, &already_changed, &applied).unwrap();
+            assert!(std::ptr::eq(interim[0], &already_changed.art_meshes[0]));
+            assert!(std::ptr::eq(interim[1], &already_changed.art_meshes[1]));
+            assert!(std::ptr::eq(interim[2], &already_changed.art_meshes[1]));
+            twice.art_meshes[1].uvs[0] += 0.25;
+            assert!(reference_meshes(&twice, &old, &active).is_err());
+        }
         let stale = MeshIdMap::new([("Typo".into(), "Light".into())]).unwrap();
         assert!(bundle_ids(&current, &already_changed, Some(&stale), &ids).is_err());
         let bogus = MeshIdMap::new([("Missing".into(), "Nonexistent".into())]).unwrap();
