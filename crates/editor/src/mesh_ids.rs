@@ -22,10 +22,23 @@ struct Row {
 
 /// Use rows instead of JSON object keys to reject duplicate source IDs.
 pub fn decode(bytes: &[u8]) -> Result<MeshIdMap, String> {
+    decode_for(bytes, None)
+}
+
+fn decode_for(bytes: &[u8], exported: Option<&Model>) -> Result<MeshIdMap, String> {
     let doc: FileMap = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
         .map_err(|e| e.to_string())?;
     if doc.version != 1 {
         return Err("Unknown ArtMesh ID map version".into());
+    }
+    // MeshIdMap normalizes away identity rows. Verify every stated
+    // destination first, including an unchanged ID from an unrelated file.
+    if let Some(model) = exported {
+        let ids: std::collections::HashSet<_> =
+            model.art_meshes.iter().map(|m| m.id.as_str()).collect();
+        if let Some(row) = doc.meshes.iter().find(|r| !ids.contains(r.to.as_str())) {
+            return Err(format!("Unknown exported mesh ID {:?}", row.to));
+        }
     }
     MeshIdMap::new(doc.meshes.into_iter().map(|r| (r.from, r.to)))
 }
@@ -37,6 +50,12 @@ pub fn encode(ids: &MeshIdMap) -> Result<Vec<u8>, String> {
 
 pub fn read(path: &Path) -> Result<MeshIdMap, String> {
     decode(&std::fs::read(path).map_err(|e| e.to_string())?)
+}
+
+/// A comparison map targets the existing export. Use the ordinary
+/// reader above for rename plans that introduce new IDs.
+pub fn read_for_comparison(path: &Path, exported: &Model) -> Result<MeshIdMap, String> {
+    decode_for(&std::fs::read(path).map_err(|e| e.to_string())?, Some(exported))
 }
 
 pub fn write_new(path: &Path, ids: &MeshIdMap) -> Result<(), String> {
@@ -260,6 +279,13 @@ fn compare(s: &Session, candidate: Model) -> Result<Verification, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comparison_rejects_unknown_identity_rows_before_normalizing() {
+        let bytes = br#"{"version":1,"meshes":[{"from":"Other","to":"Other"}]}"#;
+        assert!(decode(bytes).unwrap().is_empty());
+        assert!(decode_for(bytes, Some(&Model::new())).unwrap_err().contains("Other"));
+    }
+
     #[test]
     fn strict_json_and_exclusive_writes() {
         let ids = MeshIdMap::new([("Mesh".into(), "Forelock".into())]).unwrap();
