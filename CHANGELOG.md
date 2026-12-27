@@ -121,9 +121,18 @@
   meshes can also shrink to a point at the hidden end. The preview shows
   any adjustment needed to keep the last full-size key distinct at the
   parameter's precision. Targets with opacity blend shapes get a separate
-  opacity deformer so the entire result fades out. For additive lights
-  clipped to several objects, an optional crossfade keeps the light on
-  the objects that stay visible. One undo takes back the whole operation.
+  opacity deformer so the entire result fades out. Additive lights and
+  compatible multiply shadows have separate crossfade options. Shared
+  shadows switch to the remaining masks by the last full-size key. Use
+  **Add multiply shadows to existing visibility keys** to keep matching
+  linear visibility keys and update only their shadows. The editor lists
+  related masks for confirmation, recognises a private opacity deformer
+  and rejects fades that an opacity blend shape can override. One undo
+  takes back the whole operation.
+- **Save successive shadow switches together.** A second switch can split
+  a shared shadow again. The project writer replays the new axes in order,
+  and reference export follows the verified copies back to the original
+  artwork, including when the reference is an intermediate save.
 - **Save a project copy with the new axis.** The cmo3 exporter preserves
   the existing keyforms and extended interpolation samples when adding a
   linear axis to an imported object, including when the parameter range
