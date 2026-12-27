@@ -1,12 +1,14 @@
 //! Non-destructive visibility keys. Each new key gets a whole copy of the
 //! existing grid. A mask uses texture coverage even at zero drawable opacity,
 //! so a terminal key can also take the geometry down to a single point.
+mod family;
 mod parent;
 use crate::blend::{key_segment, key_tolerances};
 use crate::edit::{self, Target};
 use ayatsuri_format::model::{
     AlphaBlend, ArtMesh, Binding, BindingAxis, Blend, ColorBlend, DeformerKind, Model, flags,
 };
+pub use family::{MaskSources, mask_layer, mask_source};
 pub use parent::{insert_opacity_parent, is_opacity_parent};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -18,6 +20,20 @@ pub struct Options {
     pub collapse_from: Option<f32>,
     /// Fade compatible additive effects that include selected mask sources.
     pub fade_additive: bool,
+}
+
+/// An existing visibility animation can acquire multiply-mask handling
+/// without rebuilding (or adding a second axis to) any of its targets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Operation {
+    Create { options: Options, fade_multiply: bool },
+    AddMultiply,
+}
+
+impl From<Options> for Operation {
+    fn from(options: Options) -> Self {
+        Self::Create { options, fade_multiply: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,20 +48,33 @@ pub enum Error {
     Precision,
     TooLarge,
     UnsupportedMask,
+    ExistingKeys,
+    NoMultiply,
+    EffectBound,
+    OpacityShape,
+    IncompleteMasks,
 }
 
 /// How an extra linear axis affects the old keyforms, including sampled ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     Copy,
-    Fade { show_at_max: bool, collapse: bool },
+    Fade {
+        show_at_max: bool,
+        collapse: bool,
+    },
+    /// Move multiply shading to the retained mask at the last full-size
+    /// key. The shrinking mask must contribute nothing beyond this point.
+    Handoff {
+        show_at_max: bool,
+        retained: bool,
+    },
 }
 
 impl Layer {
     /// Scalar opacity and whether to collapse this slice. Compute the weight
     /// from the key itself, not its index: intermediate keys need not be even.
     pub fn slice(self, axis: &BindingAxis, index: usize) -> (f32, bool) {
-        let Self::Fade { show_at_max, collapse } = self else { return (1., false) };
         let (Some(&first), Some(&last), Some(&key)) =
             (axis.keys.first(), axis.keys.last(), axis.keys.get(index))
         else {
@@ -54,9 +83,18 @@ impl Layer {
         if last <= first {
             return (1., false);
         }
-        let t = (key - first) / (last - first);
-        let gain = if show_at_max { t } else { 1. - t };
-        (gain, collapse && index == if show_at_max { 0 } else { axis.keys.len() - 1 })
+        match self {
+            Self::Copy => (1., false),
+            Self::Fade { show_at_max, collapse } => {
+                let t = (key - first) / (last - first);
+                let gain = if show_at_max { t } else { 1. - t };
+                (gain, collapse && index == if show_at_max { 0 } else { axis.keys.len() - 1 })
+            }
+            Self::Handoff { show_at_max, retained } => {
+                let visible = index == if show_at_max { axis.keys.len() - 1 } else { 0 };
+                (if visible != retained { 1. } else { 0. }, false)
+            }
+        }
     }
 }
 
@@ -143,6 +181,13 @@ fn check_axis(m: &Model, target: Target, axis: &BindingAxis, mode: Layer) -> Res
     if b.axes.iter().any(|a| a.parameter == axis.parameter) {
         return Err(Error::Bound);
     }
+    if matches!(mode, Layer::Handoff { .. }) {
+        let Target::ArtMesh(i) = target else { return Err(Error::UnsupportedMask) };
+        let a = m.art_meshes.get(i).ok_or(Error::Unsupported)?;
+        if keys.len() != 3 || !multiply(a) || !safe_mask(a) || a.masks.is_empty() {
+            return Err(Error::UnsupportedMask);
+        }
+    }
     if matches!(mode, Layer::Fade { collapse: true, .. }) && (!can_pin || keys.len() < 3) {
         return Err(if parent::needs_parent(m, target) {
             Error::UnsupportedRig
@@ -219,6 +264,19 @@ fn additive(a: &ArtMesh) -> bool {
         == Blend { color: ColorBlend::AddCompatible, alpha: AlphaBlend::Over }
 }
 
+fn multiply(a: &ArtMesh) -> bool {
+    Blend::of(a.blend, a.flags)
+        == Blend { color: ColorBlend::MultiplyCompatible, alpha: AlphaBlend::Over }
+}
+
+fn effect_layer(a: &ArtMesh, axis: &BindingAxis, show_at_max: bool, retained: bool) -> Layer {
+    if multiply(a) && axis.keys.len() == 3 {
+        Layer::Handoff { show_at_max, retained }
+    } else {
+        Layer::Fade { show_at_max: show_at_max != retained, collapse: false }
+    }
+}
+
 fn safe_mask(a: &ArtMesh) -> bool {
     a.flags & flags::INVERTED_MASK == 0
         && !a.clip_inherit
@@ -227,65 +285,14 @@ fn safe_mask(a: &ArtMesh) -> bool {
         && a.blend_shapes.is_empty()
 }
 
-/// An adjacent pair produced by a shared additive mask fade. Recognise only
-/// complementary sheets, with identical artwork and an ordered mask subset.
-/// Returning the original also lets reference export reuse its UVs.
-pub fn mask_source(model: &Model, copy: usize) -> Option<usize> {
-    let a = model.art_meshes.get(copy)?;
-    let b = model.art_meshes.get(copy.checked_add(1)?)?;
-    if a.masks.is_empty()
-        || a.masks.len() >= b.masks.len()
-        || !additive(a)
-        || !safe_mask(a)
-        || a.flags != b.flags
-        || a.blend != b.blend
-        || !safe_mask(b)
-        || a.parent_part != b.parent_part
-        || a.parent_deformer != b.parent_deformer
-        || a.vertex_count != b.vertex_count
-        || a.texture != b.texture
-        || a.indices != b.indices
-        || a.uvs != b.uvs
-        || a.positions != b.positions
-        || a.draw_orders != b.draw_orders
-        || a.multiply != b.multiply
-        || a.screen != b.screen
-        || a.binding != b.binding
-        || a.enabled != b.enabled
-        || a.visible != b.visible
-        || !b.masks.iter().filter(|x| a.masks.contains(x)).eq(a.masks.iter())
-    {
-        return None;
-    }
-    let axis = a.binding.axes.last()?;
-    let size = a.binding.keyform_count();
-    if axis.keys.len() < 2 || a.opacities.len() != size || b.opacities.len() != size {
-        return None;
-    }
-    let n = size / axis.keys.len();
-    for high in [false, true] {
-        let gain = Layer::Fade { show_at_max: high, collapse: false };
-        let anchor = if high { size - n } else { 0 };
-        let inverse = Layer::Fade { show_at_max: !high, collapse: false };
-        if n > 0
-            && a.opacities.iter().zip(&b.opacities).enumerate().all(|(i, (&copy, &source))| {
-                let Some(&original) = b.opacities.get(anchor + i % n) else { return false };
-                source == original * gain.slice(axis, i / n).0
-                    && copy == original * inverse.slice(axis, i / n).0
-            })
-        {
-            return Some(copy + 1);
-        }
-    }
-    None
-}
-
 /// Information for a preview and for the editor's undoable command.
 #[derive(Debug, Default, PartialEq)]
 pub struct Changes {
     /// The key actually used, in parameter units, including precision adjustments.
     pub collapse_from: Option<f32>,
     pub opacity_parents: usize,
+    /// Existing identity parents read on behalf of their selected children.
+    pub reused_parents: Vec<usize>,
     pub meshes: usize,
     pub effects: Vec<usize>,
     pub split: Vec<usize>,
@@ -294,15 +301,175 @@ pub struct Changes {
 struct Plan {
     changes: Changes,
     axis: BindingAxis,
-    layer: Layer,
+    show_at_max: bool,
+    target_layer: Option<Layer>,
     affected: Vec<bool>,
+    related: Vec<Target>,
 }
 
-fn plan(m: &Model, targets: &[Target], parameter: usize, options: Options) -> Result<Plan, Error> {
-    if targets.is_empty() {
-        return Err(Error::Empty);
+// A third linear opacity key alone doesn't tell us when the geometry
+// collapses. Only treat it as the handoff if the middle form is still
+// full size and every hidden form is pinned to its own point.
+fn matches_collapse(points: &[f32], count: usize, stride: usize, high: bool) -> bool {
+    if count == 0 || !points.len().is_multiple_of(count) {
+        return false;
     }
+    let per = points.len() / count;
+    if per == 0 || !per.is_multiple_of(2) {
+        return false;
+    }
+    let slab = per * stride;
+    points.chunks_exact(3 * slab).all(|forms| {
+        let (low, rest) = forms.split_at(slab);
+        let (middle, top) = rest.split_at(slab);
+        let (visible, hidden) = if high { (top, low) } else { (low, top) };
+        visible == middle
+            && hidden.chunks_exact(per).all(|form| {
+                let Some((point, others)) = form.as_chunks::<2>().0.split_first() else {
+                    return false;
+                };
+                point.iter().all(|v| v.is_finite()) && others.iter().all(|p| p == point)
+            })
+    })
+}
+
+// Read the *whole* opacity grid, including any axes added after visibility.
+// A zero on a single pose or a coincidental key at one end is insufficient.
+fn existing(m: &Model, t: Target, parameter: usize) -> Option<Options> {
+    let p = m.parameters.get(parameter)?;
+    let (binding, _, can_pin) = target_info(m, t)?;
+    if parent::needs_parent(m, t) {
+        return None;
+    }
+    let (opacity, points) = match t {
+        Target::ArtMesh(i) => {
+            let a = m.art_meshes.get(i)?;
+            (&a.opacities, Some(&a.positions))
+        }
+        Target::Deformer(i) => match &m.deformers.get(i)?.kind {
+            DeformerKind::Warp(w) => (&w.opacities, Some(&w.positions)),
+            DeformerKind::Rotation(r) => (&r.opacities, None),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut matches =
+        binding.axes.iter().enumerate().filter(|(_, a)| a.parameter as usize == parameter);
+    let (index, axis) = matches.next()?;
+    if matches.next().is_some()
+        || binding.curve(axis.parameter).is_some()
+        || opacity.len() != binding.keyform_count()
+        || !opacity.iter().any(|&x| x > 0.)
+        || opacity.iter().any(|&x| !x.is_finite() || x < 0.)
+        || axis.keys.first() != Some(&p.min)
+        || axis.keys.last() != Some(&p.max)
+        || !(2..=3).contains(&axis.keys.len())
+    {
+        return None;
+    }
+    let stride =
+        binding.axes.iter().take(index).try_fold(1usize, |n, a| n.checked_mul(a.keys.len()))?;
+    let width = stride.checked_mul(axis.keys.len())?;
+    if width == 0 || !opacity.len().is_multiple_of(width) {
+        return None;
+    }
+    for show_at_max in [false, true] {
+        let layer = Layer::Fade { show_at_max, collapse: false };
+        let anchor = if show_at_max { width - stride } else { 0 };
+        if opacity.chunks_exact(width).all(|block| {
+            block.iter().enumerate().all(|(i, &value)| {
+                let gain = layer.slice(axis, i / stride).0;
+                if gain == 0. {
+                    value == 0.
+                } else {
+                    block
+                        .get(anchor + i % stride)
+                        .is_some_and(|base| (value - gain * base).abs() <= 1e-6)
+                }
+            })
+        }) {
+            let collapse_from = match axis.keys.as_slice() {
+                [_, _] => None,
+                [_, key, _]
+                    if can_pin && matches_collapse(points?, opacity.len(), stride, show_at_max) =>
+                {
+                    Some(*key)
+                }
+                _ => return None,
+            };
+            return Some(Options { show_at_max, collapse_from, fade_additive: false });
+        }
+    }
+    None
+}
+
+/// For an opacity blend shape the keys live on a private identity parent.
+/// Never climb past an edited rig or expand the selection to its siblings.
+fn reuse_keys(
+    m: &Model,
+    t: Target,
+    parameter: usize,
+    parents: &mut Vec<usize>,
+) -> Result<Options, Error> {
+    let (binding, parent, _) = target_info(m, t).ok_or(Error::ExistingKeys)?;
+    if !parent::needs_parent(m, t) {
+        return existing(m, t, parameter).ok_or(Error::ExistingKeys);
+    }
+    if binding.axes.iter().any(|a| a.parameter as usize == parameter) {
+        return Err(Error::OpacityShape);
+    }
+    let i = parent.ok_or(Error::ExistingKeys)? as usize;
+    let d = m.deformers.get(i).ok_or(Error::ExistingKeys)?;
+    if !is_opacity_parent(m, d)
+        || m.art_meshes.iter().filter(|a| a.parent_deformer == parent).count()
+            + m.deformers.iter().filter(|a| a.parent_deformer == parent).count()
+            != 1
+    {
+        return Err(Error::ExistingKeys);
+    }
+    let options = existing(m, Target::Deformer(i), parameter).ok_or(Error::ExistingKeys)?;
+    parents.push(i);
+    Ok(options)
+}
+
+/// Find the actual owner of matching visibility keys. A retained mask may
+/// be a child mesh several levels below the deformer carrying the fade.
+fn mask_owner(m: &Model, mesh: usize, parameter: usize, options: Options) -> Option<Target> {
+    let mut t = Target::ArtMesh(mesh);
+    let mut owner = None;
+    for _ in 0..=m.deformers.len() {
+        if existing(m, t, parameter) == Some(options) {
+            owner = Some(t);
+        }
+        let Some(i) = target_info(m, t)?.1 else { return owner };
+        t = Target::Deformer(i as usize);
+    }
+    None
+}
+
+fn plan_once(
+    m: &Model,
+    targets: &[Target],
+    parameter: usize,
+    operation: Operation,
+) -> Result<Plan, Error> {
+    let (&first, rest) = targets.split_first().ok_or(Error::Empty)?;
     let p = m.parameters.get(parameter).ok_or(Error::Parameter)?;
+    let reuse = operation == Operation::AddMultiply;
+    let mut reused_parents = Vec::new();
+    let mut related = Vec::new();
+    let (options, fade_multiply) = match operation {
+        Operation::Create { options, fade_multiply } => (options, fade_multiply),
+        Operation::AddMultiply => {
+            let options = reuse_keys(m, first, parameter, &mut reused_parents)?;
+            for &t in rest {
+                if reuse_keys(m, t, parameter, &mut reused_parents)? != options {
+                    return Err(Error::ExistingKeys);
+                }
+            }
+            (options, true)
+        }
+    };
     let mut keys = vec![p.min];
     if let Some(v) = options.collapse_from {
         if !(p.min < v && v < p.max && v.is_finite()) {
@@ -319,7 +486,7 @@ fn plan(m: &Model, targets: &[Target], parameter: usize, options: Options) -> Re
         if lo > hi || lo <= p.min || hi >= p.max {
             return Err(Error::Precision);
         }
-        keys.push(v.clamp(lo, hi));
+        keys.push(if reuse { v } else { v.clamp(lo, hi) });
     }
     keys.push(p.max);
     let axis = BindingAxis { parameter: parameter as u32, keys };
@@ -333,7 +500,9 @@ fn plan(m: &Model, targets: &[Target], parameter: usize, options: Options) -> Re
         })
     };
     for (k, &target) in targets.iter().enumerate() {
-        check_axis(m, target, &axis, layer)?;
+        if !reuse {
+            check_axis(m, target, &axis, layer)?;
+        }
         if targets.iter().take(k).any(|&t| t == target)
             || below(target_info(m, target).ok_or(Error::Unsupported)?.1)
         {
@@ -348,13 +517,16 @@ fn plan(m: &Model, targets: &[Target], parameter: usize, options: Options) -> Re
         .collect();
     let mut changes = Changes {
         collapse_from: options.collapse_from.and_then(|_| axis.keys.get(1).copied()),
-        opacity_parents: targets.iter().filter(|&&t| parent::needs_parent(m, t)).count(),
+        opacity_parents: targets.iter().filter(|&&t| !reuse && parent::needs_parent(m, t)).count(),
+        reused_parents,
         meshes: affected.iter().filter(|v| **v).count(),
         ..Changes::default()
     };
-    if options.fade_additive {
+    if options.fade_additive || fade_multiply {
         for (i, a) in m.art_meshes.iter().enumerate() {
-            if !additive(a) || affected.get(i) == Some(&true) {
+            if !((options.fade_additive && additive(a)) || (fade_multiply && multiply(a)))
+                || affected.get(i) == Some(&true)
+            {
                 continue;
             }
             let n = a.masks.iter().filter(|&&j| affected.get(j as usize) == Some(&true)).count();
@@ -372,24 +544,81 @@ fn plan(m: &Model, targets: &[Target], parameter: usize, options: Options) -> Re
                 m,
                 Target::ArtMesh(i),
                 &axis,
-                Layer::Fade { show_at_max: options.show_at_max, collapse: false },
-            )?;
+                effect_layer(a, &axis, options.show_at_max, false),
+            )
+            .map_err(|e| if e == Error::Bound { Error::EffectBound } else { e })?;
             changes.effects.push(i);
             if n < a.masks.len() {
                 changes.split.push(i);
+                if reuse {
+                    for &index in &a.masks {
+                        let j = index as usize;
+                        if affected.get(j) == Some(&false)
+                            && let Some(owner) = mask_owner(m, j, parameter, options)
+                            && !related.contains(&owner)
+                        {
+                            related.push(owner);
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(Plan { changes, axis, layer, affected })
+    if reuse && changes.effects.is_empty() {
+        return Err(Error::NoMultiply);
+    }
+    Ok(Plan {
+        changes,
+        axis,
+        show_at_max: options.show_at_max,
+        target_layer: (!reuse).then_some(layer),
+        affected,
+        related,
+    })
+}
+
+fn plan(
+    m: &Model,
+    targets: &[Target],
+    parameter: usize,
+    operation: Operation,
+) -> Result<Plan, Error> {
+    let plan = plan_once(m, targets, parameter, operation)?;
+    if !plan.related.is_empty() {
+        return Err(Error::IncompleteMasks);
+    }
+    Ok(plan)
+}
+
+/// Collect the whole connected set, including masks reached through another
+/// shared shadow. The caller must explicitly confirm the additional targets.
+pub fn related_masks(
+    m: &Model,
+    targets: &[Target],
+    parameter: usize,
+) -> Result<Vec<Target>, Error> {
+    let mut all = targets.to_vec();
+    loop {
+        let linked = plan_once(m, &all, parameter, Operation::AddMultiply)?.related;
+        if linked.is_empty() {
+            return Ok(all.split_off(targets.len()));
+        }
+        for t in linked {
+            if all.contains(&t) {
+                return Err(Error::Overlap);
+            }
+            all.push(t);
+        }
+    }
 }
 
 pub fn preview(
     m: &Model,
     targets: &[Target],
     parameter: usize,
-    options: Options,
+    operation: impl Into<Operation>,
 ) -> Result<Changes, Error> {
-    Ok(plan(m, targets, parameter, options)?.changes)
+    Ok(plan(m, targets, parameter, operation.into())?.changes)
 }
 
 /// Insert a copy immediately below the source, including when equal draw
@@ -409,16 +638,19 @@ pub fn bind(
     m: &mut Model,
     targets: &[Target],
     parameter: usize,
-    options: Options,
+    operation: impl Into<Operation>,
 ) -> Result<Changes, Error> {
-    let Plan { changes, axis, layer, affected } = plan(m, targets, parameter, options)?;
+    let Plan { changes, axis, show_at_max, target_layer, affected, .. } =
+        plan(m, targets, parameter, operation.into())?;
     let mut copies = vec![];
     let mut parents = vec![];
-    for &t in targets {
-        if parent::needs_parent(m, t) {
-            parents.push(t);
-        } else {
-            extend(m, t, &axis, layer)?;
+    if let Some(layer) = target_layer {
+        for &t in targets {
+            if parent::needs_parent(m, t) {
+                parents.push(t);
+            } else {
+                extend(m, t, &axis, layer)?;
+            }
         }
     }
     // Deformer insertions renumber later deformers. Work backwards so that
@@ -431,25 +663,21 @@ pub fn bind(
     });
     for t in parents {
         let id = parent::free_id(m);
-        insert_opacity_parent(m, t, &axis, options.show_at_max, id)?;
+        insert_opacity_parent(m, t, &axis, show_at_max, id)?;
     }
     for &i in &changes.effects {
+        let effect = m.art_meshes.get(i).ok_or(Error::Unsupported)?;
         if changes.split.contains(&i) {
-            let copy = m.art_meshes.get(i).ok_or(Error::Unsupported)?.clone();
-            let retained: Vec<usize> = copy
+            let retained: Vec<usize> = effect
                 .masks
                 .iter()
                 .enumerate()
                 .filter_map(|(k, &j)| (affected.get(j as usize) == Some(&false)).then_some(k))
                 .collect();
-            copies.push((i, copy, retained));
+            copies.push((i, effect.clone(), retained));
         }
-        extend(
-            m,
-            Target::ArtMesh(i),
-            &axis,
-            Layer::Fade { show_at_max: options.show_at_max, collapse: false },
-        )?;
+        let layer = effect_layer(effect, &axis, show_at_max, false);
+        extend(m, Target::ArtMesh(i), &axis, layer)?;
     }
     // Later slots first. Inserting at a higher index can still remap masks
     // on a lower-index mesh, so take the live indices before each insertion.
@@ -457,13 +685,9 @@ pub fn bind(
         let original = m.art_meshes.get(i).ok_or(Error::Unsupported)?;
         copy.masks = retained.iter().filter_map(|&k| original.masks.get(k).copied()).collect();
         copy.id = edit::free_mesh_id(m);
+        let layer = effect_layer(&copy, &axis, show_at_max, true);
         insert_mask_copy(m, i, copy)?;
-        extend(
-            m,
-            Target::ArtMesh(i),
-            &axis,
-            Layer::Fade { show_at_max: !options.show_at_max, collapse: false },
-        )?;
+        extend(m, Target::ArtMesh(i), &axis, layer)?;
     }
     Ok(changes)
 }

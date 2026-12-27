@@ -5045,6 +5045,225 @@ mod tests {
     }
 
     #[test]
+    fn multiply_shadows_hand_off_before_collapse_in_either_direction() {
+        use crate::visibility::{self, Error, Operation, Options};
+        use ayatsuri_format::model::flags;
+        for show_at_max in [false, true] {
+            for key in [None, Some(if show_at_max { 0.003 } else { 0.997 })] {
+                let mut m = test_model();
+                for (id, masks) in [("Other", vec![]), ("Shade", vec![0, 1]), ("Local", vec![0])] {
+                    let mut mesh = m.art_meshes[0].clone();
+                    mesh.id = id.into();
+                    mesh.masks = masks;
+                    mesh.opacities = vec![0.25, 0.8];
+                    if id != "Other" {
+                        mesh.flags = flags::BLEND_MULTIPLICATIVE;
+                    }
+                    m.art_meshes.push(mesh);
+                }
+                let targets = [Target::ArtMesh(0)];
+                let options = Options { show_at_max, collapse_from: key, fade_additive: true };
+                let mut retrofit = m.clone();
+                assert!(
+                    visibility::bind(&mut retrofit, &targets, 1, options)
+                        .unwrap()
+                        .effects
+                        .is_empty()
+                );
+                let old = retrofit.art_meshes[0].opacities.clone();
+                let op = Operation::Create { options, fade_multiply: true };
+                let preview = visibility::preview(&m, &targets, 1, op).unwrap();
+                assert_eq!(preview.split, [2]);
+                assert_eq!(preview.effects, [2, 3]);
+                assert_eq!(visibility::bind(&mut m, &targets, 1, op), Ok(preview));
+                visibility::bind(&mut retrofit, &targets, 1, Operation::AddMultiply).unwrap();
+                assert_eq!(retrofit.art_meshes[0].opacities, old);
+                assert_eq!(retrofit.art_meshes.len(), m.art_meshes.len());
+                for (a, b) in retrofit.art_meshes.iter().zip(&m.art_meshes) {
+                    assert_eq!(a.id, b.id);
+                    assert_eq!(a.masks, b.masks);
+                    assert_eq!(a.binding, b.binding);
+                    assert_eq!(a.positions, b.positions);
+                    assert_eq!(a.opacities, b.opacities);
+                }
+                assert_eq!(
+                    visibility::bind(&mut retrofit, &targets, 1, Operation::AddMultiply),
+                    Err(Error::EffectBound)
+                );
+                assert_eq!(visibility::mask_source(&m, 2), Some(3));
+                assert_eq!(m.art_meshes[2].masks, [1]);
+                assert_eq!(m.art_meshes[3].masks, [0, 1]);
+                assert_eq!(m.art_meshes[3].opacities, m.art_meshes[4].opacities);
+                let n = if key.is_some() { 3 } else { 2 };
+                for i in 0..n {
+                    let visible = i == if show_at_max { n - 1 } else { 0 };
+                    for (j, original) in [0.25, 0.8].iter().enumerate() {
+                        assert_eq!(
+                            m.art_meshes[2].opacities[i * 2 + j],
+                            if visible { 0. } else { *original }
+                        );
+                        assert_eq!(
+                            m.art_meshes[3].opacities[i * 2 + j],
+                            if visible { *original } else { 0. }
+                        );
+                    }
+                }
+                m.art_meshes[2].opacities[2] += 0.01;
+                assert_eq!(visibility::mask_source(&m, 2), None);
+            }
+        }
+    }
+
+    #[test]
+    fn multiply_retrofit_rejects_partial_visibility_and_unsafe_masks_before_editing() {
+        use crate::visibility::{self, Error, Operation::AddMultiply, Options};
+        use ayatsuri_format::model::flags;
+        let mut m = test_model();
+        for id in ["Other", "Shade", "Inverted"] {
+            let mut mesh = m.art_meshes[0].clone();
+            mesh.id = id.into();
+            m.art_meshes.push(mesh);
+        }
+        let a = Target::ArtMesh(0);
+        let b = Target::ArtMesh(1);
+        assert_eq!(visibility::preview(&m, &[a], 1, AddMultiply), Err(Error::ExistingKeys));
+        let options = Options { collapse_from: Some(0.8), ..Options::default() };
+        visibility::bind(&mut m, &[a], 1, options).unwrap();
+        visibility::bind(&mut m, &[b], 1, Options { show_at_max: true, ..options }).unwrap();
+        assert_eq!(visibility::preview(&m, &[a, b], 1, AddMultiply), Err(Error::ExistingKeys));
+        assert_eq!(visibility::preview(&m, &[a], 1, AddMultiply), Err(Error::NoMultiply));
+        let mut animated = m.clone();
+        animated.art_meshes[0].positions[4] += 0.1;
+        assert_eq!(visibility::preview(&animated, &[a], 1, AddMultiply), Err(Error::ExistingKeys));
+        for i in [2, 3] {
+            m.art_meshes[i].masks = vec![0, 1];
+            m.art_meshes[i].flags = flags::BLEND_MULTIPLICATIVE;
+        }
+        m.art_meshes[3].flags |= flags::INVERTED_MASK;
+        let before = m.art_meshes.clone();
+        assert_eq!(visibility::bind(&mut m, &[a], 1, AddMultiply), Err(Error::UnsupportedMask));
+        assert_eq!(m.art_meshes.len(), before.len());
+        for (a, b) in m.art_meshes.iter().zip(before) {
+            assert_eq!(a.binding, b.binding);
+            assert_eq!(a.opacities, b.opacities);
+        }
+        m.art_meshes[0].opacities[3] += 0.01;
+        assert_eq!(visibility::preview(&m, &[a], 1, AddMultiply), Err(Error::ExistingKeys));
+    }
+
+    fn shadow_fixture() -> Model {
+        use ayatsuri_format::model::flags;
+        let mut m = test_model();
+        for id in ["Other", "Rest", "Shade"] {
+            let mut mesh = m.art_meshes[0].clone();
+            mesh.id = id.into();
+            if id == "Shade" {
+                mesh.masks = vec![0, 1, 2];
+                mesh.flags = flags::BLEND_MULTIPLICATIVE;
+            }
+            m.art_meshes.push(mesh);
+        }
+        m
+    }
+
+    fn add_opacity_shape(m: &mut Model) {
+        use ayatsuri_format::model::BlendShape;
+        let mut p = m.parameters[0].clone();
+        p.blend_shape = true;
+        p.id = "Expression".into();
+        m.parameters.push(p);
+        m.art_meshes[0].blend_shapes.push(BlendShape {
+            parameter: 2,
+            keys: vec![1.],
+            positions: vec![],
+            limits: vec![],
+            opacities: vec![0.9],
+            multiply: vec![],
+            screen: vec![],
+            angles: vec![],
+            origins_x: vec![],
+            origins_y: vec![],
+            scales: vec![],
+            draw_orders: vec![],
+            intensities: vec![],
+        });
+    }
+
+    #[test]
+    fn shadow_reuse_rejects_a_hidden_key_that_an_opacity_shape_can_override() {
+        use crate::visibility::{self, Operation::AddMultiply, Options};
+        let mut m = shadow_fixture();
+        let targets = [Target::ArtMesh(0)];
+        m.art_meshes[0].opacities.fill(0.6);
+        visibility::bind(&mut m, &targets, 1, Options::default()).unwrap();
+        add_opacity_shape(&mut m);
+        let mut puppet = crate::Puppet::new(m.clone());
+        puppet.set_value(1, 1.);
+        puppet.set_value(2, 1.);
+        puppet.update();
+        let mesh = puppet.drawables().find(|a| a.mesh == 0).unwrap();
+        assert!((mesh.opacity - 0.3).abs() < 1e-6);
+        let before = m.art_meshes.len();
+        assert!(visibility::preview(&m, &targets, 1, AddMultiply).is_err());
+        assert!(visibility::bind(&mut m, &targets, 1, AddMultiply).is_err());
+        assert_eq!(m.art_meshes.len(), before);
+        assert_eq!(m.art_meshes[3].binding.axes.len(), 1);
+    }
+
+    #[test]
+    fn shadow_reuse_resolves_only_a_private_identity_opacity_parent() {
+        use crate::visibility::{self, Operation::AddMultiply, Options};
+        let mut m = shadow_fixture();
+        add_opacity_shape(&mut m);
+        let targets = [Target::ArtMesh(0)];
+        let changes = visibility::bind(&mut m, &targets, 1, Options::default()).unwrap();
+        assert_eq!(changes.opacity_parents, 1);
+        let parent = m.art_meshes[0].parent_deformer.unwrap() as usize;
+        let mut same = m.clone();
+        let mut shared = m.clone();
+        shared.art_meshes[1].parent_deformer = Some(parent as u32);
+        assert!(visibility::preview(&shared, &targets, 1, AddMultiply).is_err());
+        let mut edited = m.clone();
+        let DeformerKind::Rotation(r) = &mut edited.deformers[parent].kind else { panic!() };
+        r.scales.fill(2.);
+        assert!(visibility::preview(&edited, &targets, 1, AddMultiply).is_err());
+        let result = visibility::bind(&mut m, &targets, 1, AddMultiply).unwrap();
+        let direct =
+            visibility::bind(&mut same, &[Target::Deformer(parent)], 1, AddMultiply).unwrap();
+        assert_eq!(result.split, direct.split);
+        assert_eq!(m.deformers.len(), 1);
+        for (a, b) in m.art_meshes.iter().zip(&same.art_meshes) {
+            assert_eq!(a.masks, b.masks);
+            assert_eq!(a.opacities, b.opacities);
+            assert_eq!(a.binding, b.binding);
+        }
+        assert!(visibility::bind(&mut m, &targets, 1, AddMultiply).is_err());
+    }
+
+    #[test]
+    fn shadow_reuse_does_not_commit_half_of_a_shared_mask_switch() {
+        use crate::visibility::{self, Operation::AddMultiply, Options};
+        let mut m = shadow_fixture();
+        let pair = [Target::ArtMesh(0), Target::ArtMesh(1)];
+        visibility::bind(
+            &mut m,
+            &pair,
+            1,
+            Options { collapse_from: Some(0.997), ..Options::default() },
+        )
+        .unwrap();
+        for single in pair {
+            assert!(visibility::preview(&m, &[single], 1, AddMultiply).is_err());
+            assert!(visibility::bind(&mut m, &[single], 1, AddMultiply).is_err());
+            assert_eq!(m.art_meshes.len(), 4);
+            assert_eq!(m.art_meshes[3].binding.axes.len(), 1);
+        }
+        visibility::bind(&mut m, &pair, 1, AddMultiply).unwrap();
+        assert_eq!(m.art_meshes[3].masks, [2]);
+        assert_eq!(m.art_meshes[4].masks, [0, 1, 2]);
+    }
+
+    #[test]
     fn visibility_keeps_mask_indices_when_several_lights_need_a_copy() {
         use crate::visibility::{self, Options};
         use ayatsuri_format::model::flags;

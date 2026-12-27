@@ -40,6 +40,17 @@ fn problem(error: Error) -> &'static str {
         Error::UnsupportedMask => {
             tr("This effect cannot be split safely. Check its masking and rig.")
         }
+        Error::ExistingKeys => {
+            tr("Select targets with matching linear visibility keys on this parameter.")
+        }
+        Error::NoMultiply => tr("No compatible multiply shadows use the selected masks."),
+        Error::EffectBound => tr("A light or shadow already has keys on this parameter."),
+        Error::OpacityShape => tr(
+            "An opacity blend shape can keep this target visible. Use a separate opacity deformer.",
+        ),
+        Error::IncompleteMasks => tr(
+            "Other masks on this shadow use the same visibility keys. Include them before applying.",
+        ),
     }
 }
 
