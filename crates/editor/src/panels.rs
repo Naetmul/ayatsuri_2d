@@ -558,6 +558,7 @@ pub struct EditorUi {
     loading: Option<(PathBuf, std::sync::mpsc::Receiver<BgJob>)>,
     /// A moc3 export writing its files on its own thread.
     pub(crate) exporting: Option<crate::windows::export_moc3::Exporting>,
+    pub(crate) position_report: Option<(std::path::PathBuf, crate::export::PositionChecks)>,
 
     /// Discord Rich Presence while enabled, and the app id it runs as.
     rpc: Option<crate::discord::Presence>,
@@ -1661,6 +1662,7 @@ pub(crate) enum PickFor {
     RenderFolder,
     ExportMoc3(Box<ExportDlg>),
     ExportReference(Box<ExportDlg>),
+    ExportPositions(Box<ExportDlg>),
     ExportMeshIds(Box<ExportDlg>),
     ReadMeshIds,
     WriteMeshIds(ayatsuri_core::mesh_ids::MeshIdMap),
@@ -1808,8 +1810,11 @@ struct PhysBake {
 pub(crate) struct ExportDlg {
     pub(crate) name: String,
     pub(crate) reference_model: Option<std::path::PathBuf>,
+    pub(crate) position_reference: Option<std::path::PathBuf>,
     pub(crate) migration: crate::export::Migration,
     pub(crate) reference_error: Option<String>,
+    /// A failed explicit selection must not fall back to the session map.
+    pub(crate) id_map_error: Option<String>,
     pub(crate) version: usize,
     pub(crate) physics: bool,
     pub(crate) motions: bool,
@@ -1829,6 +1834,25 @@ pub(crate) struct ExportDlg {
     /// Only rebuild an imported project when explicitly selected for this export.
     pub(crate) cmo3_rebuild: bool,
     pub(crate) cmo3_error: Option<String>,
+}
+
+impl ExportDlg {
+    pub(crate) fn clear_id_map(&mut self) {
+        self.migration.reference_ids = None;
+        self.id_map_error = None;
+        self.reference_error = None;
+    }
+
+    pub(crate) fn reset_reference(&mut self) {
+        self.reference_model = None;
+        self.position_reference = None;
+        self.migration.vtube = false;
+        self.clear_id_map();
+    }
+
+    pub(crate) fn can_export_moc3(&self, atlas_pending: bool) -> bool {
+        !atlas_pending && self.id_map_error.is_none()
+    }
 }
 
 /// The New Model dialog's working copy.
@@ -1924,6 +1948,7 @@ impl Default for EditorUi {
             dialog_pick: None,
             loading: None,
             exporting: None,
+            position_report: None,
 
             rpc: None,
             rpc_id: String::new(),

@@ -388,7 +388,7 @@ impl EditorUi {
     /// frame. One comparison a frame and a line only on a change, so the
     /// log says what the user did without a line per frame.
     pub(super) fn log_state_changes(&mut self) {
-        let states: [(&str, bool); 35] = [
+        let states = [
             ("Settings", self.show_settings),
             ("API window", self.show_api_window),
             ("Model Statistics", self.show_stats),
@@ -402,6 +402,7 @@ impl EditorUi {
             ("New Animation", self.new_anim.is_some()),
             ("Animation Details", self.anim_details.is_some()),
             ("Export Model", self.export_dlg.is_some()),
+            ("Export position check", self.position_report.is_some()),
             ("New Parameter", self.new_param.is_some()),
             ("New Folder", self.new_folder.is_some()),
             ("New Part", self.new_part.is_some()),
@@ -507,6 +508,7 @@ impl EditorUi {
             if let PickFor::ExportMoc3(dlg)
             | PickFor::ExportCmo3(dlg)
             | PickFor::ExportMeshIds(dlg)
+            | PickFor::ExportPositions(dlg)
             | PickFor::ExportReference(dlg) = why
             {
                 self.export_dlg = Some(*dlg);
@@ -548,22 +550,26 @@ impl EditorUi {
             (PickFor::ExportMoc3(dlg), Some(dir)) => self.export_moc3_to(&dlg, &dir),
             (PickFor::ExportReference(mut dlg), picked) => {
                 if let Some(path) = picked {
+                    dlg.reset_reference();
                     dlg.reference_model = Some(path);
-                    dlg.migration = Default::default();
-                    dlg.reference_error = None;
                     dlg.texture_size = None;
+                }
+                self.export_dlg = Some(*dlg);
+            }
+            (PickFor::ExportPositions(mut dlg), picked) => {
+                if let Some(path) = picked {
+                    dlg.reset_reference();
+                    dlg.position_reference = Some(path);
                 }
                 self.export_dlg = Some(*dlg);
             }
             (PickFor::ExportMeshIds(mut dlg), picked) => {
                 if let Some(path) = picked {
-                    dlg.migration.reference_ids = None;
-                    match crate::mesh_ids::read(&path) {
-                        Ok(ids) => {
-                            dlg.migration.reference_ids = Some(ids);
-                            dlg.reference_error = None;
-                        }
-                        Err(e) => dlg.reference_error = Some(e),
+                    dlg.clear_id_map();
+                    let Some(session) = &self.session else { return };
+                    match crate::mesh_ids::read_for_comparison(&path, session.puppet.model()) {
+                        Ok(ids) => dlg.migration.reference_ids = Some(ids),
+                        Err(e) => dlg.id_map_error = Some(e),
                     }
                 }
                 self.export_dlg = Some(*dlg);
@@ -834,5 +840,62 @@ impl EditorUi {
             gpu.drop_full_pages(&pages);
             log::debug!("{} full texture page(s) given back", pages.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod export_map_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn failed_map_pick_blocks_export_until_retry_or_explicit_clear() {
+        let root = std::env::temp_dir().join(format!("ay-export-map-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let invalid = root.join("invalid.json");
+        let valid = root.join("valid.json");
+        fs::write(&invalid, b"{").unwrap();
+        fs::write(&valid, br#"{"version":1,"meshes":[]}"#).unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = EditorUi::new();
+        editor.session = Some(
+            Session::create(&ctx, "test".into(), String::new(), ayatsuri_format::Model::new())
+                .unwrap(),
+        );
+        let pick = |editor: &mut EditorUi, path| {
+            let dlg = editor.export_dlg.take().unwrap();
+            editor.finish_pick(&ctx, PickFor::ExportMeshIds(Box::new(dlg)), path);
+        };
+        for bundle in [true, false] {
+            editor.open_export(0);
+            let dlg = editor.export_dlg.as_mut().unwrap();
+            dlg.reset_reference();
+            if bundle {
+                dlg.reference_model = Some(root.join("reference.model3.json"));
+            } else {
+                dlg.position_reference = Some(root.join("reference.moc3"));
+            }
+            pick(&mut editor, Some(valid.clone()));
+            pick(&mut editor, Some(invalid.clone()));
+            pick(&mut editor, None);
+            let dlg = editor.export_dlg.take().unwrap();
+            assert!(dlg.id_map_error.is_some() && !dlg.can_export_moc3(false));
+            assert!(dlg.migration.reference_ids.is_none());
+            editor.finish_pick(&ctx, PickFor::ExportMoc3(Box::new(dlg)), Some(root.clone()));
+            assert!(editor.exporting.is_none());
+            let dlg = editor.export_dlg.as_ref().unwrap();
+            assert!(dlg.id_map_error.is_some() && dlg.reference_error.is_none());
+            pick(&mut editor, Some(valid.clone()));
+            let dlg = editor.export_dlg.as_ref().unwrap();
+            assert!(dlg.can_export_moc3(false) && !dlg.can_export_moc3(true));
+            assert!(dlg.migration.reference_ids.as_ref().unwrap().is_empty());
+            pick(&mut editor, Some(root.join("missing.json")));
+            let dlg = editor.export_dlg.as_mut().unwrap();
+            assert!(!dlg.can_export_moc3(false));
+            dlg.clear_id_map();
+            assert!(dlg.can_export_moc3(false));
+            assert!(dlg.migration.reference_ids.is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

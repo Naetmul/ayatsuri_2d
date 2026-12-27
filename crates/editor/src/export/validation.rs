@@ -364,6 +364,59 @@ mod tests {
     }
 
     #[test]
+    fn export_dialog_offers_standalone_check_and_displays_both_channels() {
+        use crate::i18n::tr;
+        let ctx = egui::Context::default();
+        let mut editor = crate::panels::EditorUi::new();
+        let original = model();
+        editor.session =
+            Some(Session::create(&ctx, "test".into(), String::new(), original.clone()).unwrap());
+        editor.open_export(0);
+        let show = |ed: &mut crate::panels::EditorUi| {
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 900.),
+                    )),
+                    ..Default::default()
+                };
+                let mut frame = ctx.run_ui(input, |ui| ed.export_window(ui));
+                frame.textures_delta.clear();
+                for shape in frame.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        labels.push(t.galley.text().to_owned());
+                    }
+                }
+            }
+            labels.join(" ")
+        };
+        assert!(show(&mut editor).contains(tr("Compare .moc3…")));
+        editor.export_dlg.as_mut().unwrap().position_reference = Some("original.moc3".into());
+        let labels = show(&mut editor);
+        assert!(labels.contains(tr("Load ID map…")));
+        assert!(!labels.contains(tr("Copy VTube Studio settings and icon")));
+        editor.export_dlg.as_mut().unwrap().id_map_error = Some("fixture".into());
+        let blocked = show(&mut editor);
+        assert!(
+            blocked.contains(tr(
+                "The ID map could not be loaded. Reload or clear it before exporting."
+            ))
+        );
+        assert!(blocked.contains("fixture"));
+        editor.export_dlg = None;
+        let mut shifted = original.clone();
+        shifted.art_meshes[0].positions[1] += 3. / shifted.canvas.pixels_per_unit;
+        editor.position_report = Some(("out".into(), check(&original, &original, bytes(&shifted))));
+        let labels = show(&mut editor);
+        assert!(labels.contains(tr("Before export and decoded .moc3")));
+        assert!(labels.contains(tr("Reference and exported .moc3")));
+        assert!(labels.contains("+3.000000"));
+        assert!(labels.contains(tr("Copy report as JSON")));
+    }
+
+    #[test]
     #[ignore = "requires independent local model copies in AYATSURI_POSITION_CASE"]
     fn position_check_on_copied_project_and_published_model() {
         let root = std::path::PathBuf::from(std::env::var_os("AYATSURI_POSITION_CASE").unwrap());

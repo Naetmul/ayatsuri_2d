@@ -4,9 +4,11 @@
 use crate::panels::EditorUi;
 use crate::theme;
 use egui::Ui;
+mod positions;
 
 impl EditorUi {
     pub(crate) fn export_window(&mut self, ui: &mut Ui) {
+        self.position_report_window(ui);
         // meshes that grew past their art in Mesh Edit: the export is where
         // the atlas gets laid out for them (it waits until then)
         let outgrown = if self.export_dlg.is_some() { self.outgrown_meshes().len() } else { 0 };
@@ -20,6 +22,7 @@ impl EditorUi {
         let mut open = true;
         let mut go_moc3 = false;
         let mut pick_reference = false;
+        let mut pick_positions = false;
         let mut pick_ids = false;
         let mut go_cmo3 = false;
         let mut go_image: Option<(u32, bool, bool)> = None;
@@ -185,17 +188,15 @@ impl EditorUi {
                                 );
                             });
                             ui.end_row();
-                            ui.label(egui::RichText::new("Reference").size(16.0));
+                            ui.label(crate::i18n::tr("Reference"));
                             ui.horizontal_wrapped(|ui| {
-                                pick_reference = ui.button(
-                                    egui::RichText::new("Select .model3.json…").size(16.0),
-                                ).clicked();
-                                if dlg.reference_model.is_some()
-                                    && ui.button(egui::RichText::new("Clear").size(16.0)).clicked()
-                                {
-                                    dlg.reference_model = None;
-                                    dlg.migration = Default::default();
-                                    dlg.reference_error = None;
+                                if dlg.reference_model.is_none() && dlg.position_reference.is_none() {
+                                    pick_reference = ui.button(crate::i18n::tr("Select .model3.json…")).clicked();
+                                    pick_positions = ui.button(crate::i18n::tr("Compare .moc3…"))
+                                        .on_hover_text(crate::i18n::tr("Compare positions only. Keep the project's own textures and settings."))
+                                        .clicked();
+                                } else if ui.button(crate::i18n::tr("Clear")).clicked() {
+                                    dlg.reset_reference();
                                 }
                             });
                             ui.end_row();
@@ -230,26 +231,40 @@ impl EditorUi {
                             ui.label(egui::RichText::new(err).size(16.0)
                                 .color(crate::theme::pal().rotation_red));
                         }
-                        if let Some(path) = &dlg.reference_model {
+                        if let Some(path) = dlg.reference_model.as_ref().or(dlg.position_reference.as_ref()) {
                             let file = path.file_name().unwrap_or_default().to_string_lossy();
-                            ui.label(egui::RichText::new(format!("Reference · {file}")).size(16.0))
+                            ui.label(egui::RichText::new(file.as_ref()).size(16.0))
                                 .on_hover_text(path.display().to_string());
-                            ui.label(egui::RichText::new(
-                                "Keep matching textures, expressions, user data and groups. Choose an empty output folder.",
-                            ).size(16.0));
+                            ui.label(if dlg.position_reference.is_some() {
+                                crate::i18n::tr("Positions only. Choose a new empty output folder.")
+                            } else {
+                                crate::i18n::tr("Compare positions and keep matching textures, expressions, user data and groups. Choose an empty output folder.")
+                            });
+                            if let Some(err) = &dlg.id_map_error {
+                                ui.colored_label(crate::theme::pal().rotation_red, crate::i18n::tr(
+                                    "The ID map could not be loaded. Reload or clear it before exporting.",
+                                ));
+                                ui.label(err);
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 pick_ids = ui.button(crate::i18n::tr("Load ID map…")).clicked();
                                 let saved = dlg.migration.reference_ids.as_ref();
-                                let count = saved.or_else(||self.session.as_ref().map(|s|s.mesh_id_changes()))
-                                    .map_or(0,|ids|ids.len());
-                                ui.label(crate::i18n::trf("{count} ID changes",&[("count",&count)]));
-                                if saved.is_some() && ui.button(crate::i18n::tr("Clear")).clicked(){
-                                    dlg.migration.reference_ids = None;
-                                    dlg.reference_error = None;
+                                if dlg.id_map_error.is_none() {
+                                    let count = saved.or_else(||self.session.as_ref().map(|s|s.mesh_id_changes()))
+                                        .map_or(0,|ids|ids.len());
+                                    ui.label(crate::i18n::trf("{count} ID changes",&[("count",&count)]));
+                                }
+                                if (saved.is_some() || dlg.id_map_error.is_some()) && ui.button(crate::i18n::tr("Clear")).clicked() {
+                                    dlg.clear_id_map();
                                 }
                             });
-                            ui.checkbox(&mut dlg.migration.vtube,crate::i18n::tr("Copy VTube Studio settings and icon"))
-                                .on_hover_text(crate::i18n::tr("This file may contain private settings. Keep it local."));
+                            if dlg.reference_model.is_some() {
+                                ui.checkbox(&mut dlg.migration.vtube,crate::i18n::tr("Copy VTube Studio settings and icon"))
+                                    .on_hover_text(crate::i18n::tr("This file may contain private settings. Keep it local."));
+                            }
+                        }
+                        if let Some(cache) = self.session.as_ref().and_then(|s| s.cmo3_cache.get()) {
+                            positions::edit_points(ui, &cache.edit_points);
                         }
                         if let Some(side) = dlg.texture_size
                             && side > 16384
@@ -339,7 +354,7 @@ impl EditorUi {
                         }
                         if ui
                             .add_enabled(
-                                !pending,
+                                dlg.can_export_moc3(pending),
                                 egui::Button::new(
                                     egui::RichText::new(crate::i18n::tr("Export…")).strong(),
                                 ),
@@ -363,6 +378,14 @@ impl EditorUi {
                 rfd::FileDialog::new()
                     .set_title("Reference model · .model3.json")
                     .add_filter("Live2D model", &["json"])
+                    .pick_file()
+            });
+        } else if pick_positions {
+            let Some(dlg) = self.export_dlg.take() else { return };
+            self.pick_async(crate::panels::PickFor::ExportPositions(Box::new(dlg)), || {
+                rfd::FileDialog::new()
+                    .set_title(crate::i18n::tr("Compare .moc3…"))
+                    .add_filter("Live2D", &["moc3"])
                     .pick_file()
             });
         } else if pick_ids {
@@ -405,7 +428,11 @@ impl EditorUi {
     /// Write the Cubism bundle into the picked folder.
     /// Export to a folder, asking first when it already holds a model.
     pub(crate) fn export_moc3_to(&mut self, dlg: &crate::panels::ExportDlg, dir: &std::path::Path) {
-        if dlg.reference_model.is_some() {
+        if dlg.id_map_error.is_some() {
+            self.export_dlg = Some(dlg.clone());
+            return;
+        }
+        if dlg.reference_model.is_some() || dlg.position_reference.is_some() {
             // Never replace an existing bundle during a reference export.
             // prepare_with_reference verifies an empty, separate destination.
             self.export_moc3_now(dlg, dir, None);
@@ -518,17 +545,18 @@ impl EditorUi {
         };
         // what reads the session happens now; the pages and the writing go
         // to a thread of their own, so the editor keeps drawing
-        let job = match crate::export::prepare_with_migration(
+        let (job, checks) = match crate::export::prepare_checked(
             s,
             dir,
             &opt,
             dlg.reference_model.as_deref(),
             &dlg.migration,
+            dlg.position_reference.as_deref(),
         ) {
             Ok(job) => job,
             Err(e) => {
                 log::error!("export failed: {e}");
-                if dlg.reference_model.is_some() {
+                if dlg.reference_model.is_some() || dlg.position_reference.is_some() {
                     self.export_dlg =
                         Some(crate::panels::ExportDlg { reference_error: Some(e), ..dlg.clone() });
                 }
@@ -538,10 +566,13 @@ impl EditorUi {
         let (tx, rx) = std::sync::mpsc::channel();
         let output = dir.to_path_buf();
         std::thread::spawn(move || {
-            let _ = tx.send(match replace {
+            let report = checks.evaluate(&job);
+            report.log();
+            let result = match replace {
                 Some(names) => job.run_replacing(&output, &names),
                 None => job.run(),
-            });
+            };
+            let _ = tx.send(result.map(|files| (files, report)));
         });
         self.exporting = Some(Exporting {
             dir: dir.to_path_buf(),
@@ -565,7 +596,8 @@ impl EditorUi {
         };
         let Some(job) = self.exporting.take() else { return };
         match result {
-            Ok(files) => {
+            Ok((files, report)) => {
+                self.position_report = report.show_report().then(|| (job.dir.clone(), report));
                 log::info!(
                     "exported {} files (moc3 {}) to {} in {:.1} s",
                     files.len(),
@@ -619,5 +651,7 @@ pub(crate) struct Exporting {
     version: &'static str,
     model_file: String,
     started: std::time::Instant,
-    rx: std::sync::mpsc::Receiver<Result<Vec<std::path::PathBuf>, String>>,
+    rx: std::sync::mpsc::Receiver<ExportResult>,
 }
+
+type ExportResult = Result<(Vec<std::path::PathBuf>, crate::export::PositionChecks), String>;
