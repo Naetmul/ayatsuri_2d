@@ -21,6 +21,7 @@ mod moc3_export;
 mod motion3;
 mod paramctrl3;
 mod physics3;
+pub mod positions;
 #[cfg(feature = "documents")]
 mod psd_doc;
 #[cfg(feature = "documents")]
