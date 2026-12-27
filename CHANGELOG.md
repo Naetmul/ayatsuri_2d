@@ -2,6 +2,11 @@
 
 ## Unreleased
 ### Added
+- **Mesh position checks on export.** Compare the prepared model with
+  the decoded moc3 and optionally compare it with an earlier release.
+  Edit-point offsets from imported Cubism projects have a separate
+  information panel. The [position check guide](docs/position-checks.md)
+  also covers checking two files over a series of poses.
 - **Physics on a bone chain.** Pick the bones of one chain in the Bones
   tool and press Add physics. Each bone gets a parameter that turns it
   by up to 30 degrees either way, and a new physics group gets one
