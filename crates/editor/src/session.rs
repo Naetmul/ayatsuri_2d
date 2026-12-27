@@ -986,7 +986,7 @@ impl Session {
         let cache = Cmo3Cache::take(&mut out);
         let (within, checked) = out.within;
         info!(
-            "cmo3: {} meshes, {} deformers, {} parameters in {} folders, {} physics groups; {within}/{checked} meshes on their edit points at rest",
+            "cmo3: {} meshes, {} deformers, {} parameters in {} folders, {} physics groups; edit-point diagnostic: {within}/{checked} within 1 px",
             out.imported.model.art_meshes.len(),
             out.imported.model.deformers.len(),
             out.imported.model.parameters.len(),

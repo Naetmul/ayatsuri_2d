@@ -2,8 +2,8 @@
 // the layer importer (which packs the art and cuts the quads), then each
 // mesh takes its real points, triangles, uvs and keyforms, the deformers
 // and parameters come in with theirs, and physics follows physics3's
-// shape. At the end the model is evaluated at rest and every mesh is
-// checked against where the project says it sits.
+// shape. The difference between edit points and the evaluated pose is
+// useful context for artists. Mirrored artwork can span the whole canvas.
 //
 // Ayatsuri's top level is model units ((px - origin) / pixels per unit)
 // and a rotation's offsets are in those units too, so pixels divide by
@@ -67,9 +67,10 @@ pub struct Cmo3 {
     pub param_groups: Vec<(String, Vec<u32>)>,
     /// Deformer names, parallel to the model's deformers.
     pub deformer_names: Vec<String>,
-    /// Meshes within a pixel of the project at rest, and meshes checked.
+    /// Meshes within a pixel of their unrigged edit points, and meshes checked.
+    /// Informational only. Use positions::compare for runtime geometry.
     pub within: (usize, usize),
-    /// The meshes that landed elsewhere, worst first: pixels off and id.
+    /// Edit-point offsets over one pixel, largest first (pixels, source ID).
     pub off: Vec<(f32, String)>,
     /// What the project says that the model has no place for.
     pub keep: ayatsuri_format::CubismKeep,
@@ -753,8 +754,8 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         });
     }
 
-    // 6. the check: at default parameter values every mesh lands where the
-    //    project says it rests
+    // 6. Imported edit points can be shared by two mirrored meshes. They
+    //    describe the unrigged artwork, not a known-good runtime pose.
     let mut puppet = ayatsuri_core::Puppet::new(model.clone());
     puppet.update();
     let drawn: std::collections::HashMap<usize, Vec<f32>> =
@@ -766,9 +767,13 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
         let Some(k) = index_of(&m.id) else { continue };
         let Some(got) = drawn.get(&k) else { continue };
         let want = convert(Space::Root, &m.points);
+        if got.len() != want.len() || !got.iter().chain(&want).all(|v| v.is_finite()) {
+            log::info!("cmo3 {name}: edit-point comparison unavailable for {}", m.id);
+            continue;
+        }
         let e = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) * ppu;
         checked += 1;
-        if e <= 1.0 {
+        if e <= crate::positions::LIMIT_PX {
             within += 1;
         } else {
             worst.push((e, m.id.clone()));
@@ -778,8 +783,8 @@ pub fn build(mut ex: Extract, name: &str) -> Result<Cmo3, ImportError> {
     if !worst.is_empty() {
         let shown: Vec<String> =
             worst.iter().take(5).map(|(e, id)| format!("{id} {e:.1}px")).collect();
-        log::warn!(
-            "cmo3 {name}: {}/{checked} meshes off their rest by over a pixel: {}",
+        log::info!(
+            "cmo3 {name}: edit points vs default pose (informational), {}/{checked} meshes over 1 px: {}",
             worst.len(),
             shown.join(", ")
         );
