@@ -293,6 +293,7 @@ pub(crate) struct Cmo3Cache {
     pub physics: Option<Vec<u8>>,
     pub curves: ayatsuri_import::SavedCurves,
     pub folders: Vec<(String, String)>,
+    pub edit_points: crate::export::EditPoints,
 }
 
 impl Cmo3Cache {
@@ -324,7 +325,11 @@ impl Cmo3Cache {
             let name = if folders.is_empty() { "" } else { "Other" };
             folders.push((name.to_owned(), String::new()));
         }
-        Self { atlas, physics, curves, folders }
+        let edit_points = crate::export::EditPoints {
+            checked: out.within.1,
+            offsets: std::mem::take(&mut out.off),
+        };
+        Self { atlas, physics, curves, folders, edit_points }
     }
 }
 

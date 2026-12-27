@@ -18,6 +18,8 @@ pub(crate) mod cmo3;
 mod mesh_links;
 mod overwrite;
 mod reference;
+mod validation;
+pub use validation::{EditPoints, PositionChecks, PositionInputs};
 
 /// When reopening a renamed project, its own IDs already have the new
 /// spelling. Supply the saved map to connect it to an earlier reference.
@@ -279,9 +281,31 @@ pub fn prepare_with_migration(
     path: Option<&Path>,
     migration: &Migration,
 ) -> Result<Job, String> {
-    if path.is_none() && (migration.vtube || migration.reference_ids.is_some()) {
+    let (job, inputs) = prepare_checked(s, dir, opt, path, migration, None)?;
+    inputs.evaluate(&job).log();
+    Ok(job)
+}
+
+/// Return the immutable verification inputs alongside the export so the UI
+/// can evaluate the exact moc bytes on the worker before writing the job.
+/// A standalone .moc3 supplies positions only, never textures or settings.
+pub fn prepare_checked(
+    s: &Session,
+    dir: &Path,
+    opt: &Options,
+    path: Option<&Path>,
+    migration: &Migration,
+    positions_only: Option<&Path>,
+) -> Result<(Job, PositionInputs), String> {
+    if path.is_some() && positions_only.is_some() {
+        return Err("Choose either a reference bundle or a comparison .moc3".into());
+    }
+    if path.is_none()
+        && (migration.vtube || (migration.reference_ids.is_some() && positions_only.is_none()))
+    {
         return Err("Choose the reference .model3.json before migrating settings".into());
     }
+    let standalone = positions_only.map(|p| validation::read_reference(p, dir)).transpose()?;
     if path.is_some() {
         if opt.texture_size.is_some() {
             return Err("Disable texture resizing before using the published atlas".into());
@@ -320,8 +344,18 @@ pub fn prepare_with_migration(
         );
     }
     let model = expanded.as_ref().map_or(&base, |e| &e.model);
+    let standalone = standalone
+        .map(|source| {
+            validation::PositionReference::standalone(
+                source,
+                model,
+                migration.reference_ids.as_ref(),
+                s.mesh_id_changes(),
+            )
+        })
+        .transpose()?;
     let pngs = expanded.as_ref().map_or(&base_pngs, |e| &e.pngs);
-    let mut job = Job { files: Vec::new(), exclusive: reference.is_some() };
+    let mut job = Job { files: Vec::new(), exclusive: reference.is_some() || standalone.is_some() };
 
     let moc = ayatsuri_import::to_moc3(model, opt.version).map_err(|e| e.to_string())?;
     job.add(dir.join(format!("{name}.moc3")), &moc);
@@ -517,7 +551,12 @@ pub fn prepare_with_migration(
     } else {
         job.add(manifest_file, &ayatsuri_import::cubism_json(&model3));
     }
-    Ok(job)
+    let inputs = PositionInputs::new(
+        s,
+        expanded.map_or(base, |e| e.model),
+        reference.map(|r| r.positions).or(standalone),
+    );
+    Ok((job, inputs))
 }
 
 /// Cubism projects often supply just the parameter effects. Preserve their

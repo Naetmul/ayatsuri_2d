@@ -3,6 +3,7 @@
 //! positions, bindings, visibility, hierarchy and physics edits always
 //! come from the session. No published moc is ever copied into the output.
 use super::mesh_links::Links;
+use super::validation::PositionReference;
 use ayatsuri_core::mesh_ids::MeshIdMap;
 use ayatsuri_format::model::Model;
 use serde_json::Value;
@@ -10,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub(super) struct Reference {
+    pub positions: PositionReference,
     pub manifest: (Value, Vec<u8>),
     pub textures: Vec<(String, Vec<u8>)>,
     pub expressions: Vec<(String, String, Vec<u8>)>,
@@ -95,15 +97,51 @@ pub(super) fn same_display(a: &Value, b: &Value) -> bool {
 /// already uses the current IDs or predates a generated mask. Resolve the
 /// available source keys first. Matching below still requires every other
 /// mesh and the exact partner of each complementary mask.
-fn align_ids(model: &Model, original: &mut Model, ids: &MeshIdMap) -> Result<(), String> {
+pub(super) fn active_ids(
+    model: &Model,
+    original: &Model,
+    ids: &MeshIdMap,
+) -> Result<MeshIdMap, String> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(MeshIdMap::default());
     }
     ids.inverse().validate(model)?;
     let present: HashSet<_> = original.art_meshes.iter().map(|m| m.id.as_str()).collect();
     let active =
         MeshIdMap::new(ids.rows().into_iter().filter(|(key, _)| present.contains(key.as_str())))?;
-    active.apply(original)
+    active.validate(original)?;
+    Ok(active)
+}
+
+/// A bundle may predate the editor's complementary mask. Only that
+/// verified helper may have an explicit rename with no older source.
+fn bundle_ids(
+    model: &Model,
+    original: &Model,
+    supplied: Option<&MeshIdMap>,
+    history: &MeshIdMap,
+) -> Result<MeshIdMap, String> {
+    let ids = supplied.unwrap_or(history);
+    let active = active_ids(model, original, ids)?;
+    if supplied.is_some() && active.len() != ids.len() {
+        let present: HashSet<_> = original.art_meshes.iter().map(|m| m.id.as_str()).collect();
+        let generated: HashSet<_> = model
+            .art_meshes
+            .iter()
+            .enumerate()
+            .filter(|(index, m)| {
+                !present.contains(m.id.as_str())
+                    && ayatsuri_core::visibility::mask_source(model, *index).is_some()
+            })
+            .map(|(_, m)| m.id.as_str())
+            .collect();
+        for (from, to) in ids.pairs() {
+            if !present.contains(from) && !generated.contains(to) {
+                return Err(format!("Unknown reference mesh ID {from:?}"));
+            }
+        }
+    }
+    Ok(active)
 }
 
 /// A complementary additive pair uses the same artwork twice. Only the
@@ -112,9 +150,11 @@ fn align_ids(model: &Model, original: &mut Model, ids: &MeshIdMap) -> Result<(),
 fn reference_meshes<'a>(
     model: &Model,
     original: &'a Model,
+    active: &MeshIdMap,
 ) -> Result<Vec<&'a ayatsuri_format::model::ArtMesh>, String> {
-    let meshes: HashMap<_, _> = original.art_meshes.iter().map(|m| (&m.id, m)).collect();
-    let ids: HashSet<_> = model.art_meshes.iter().map(|m| &m.id).collect();
+    let meshes: HashMap<_, _> =
+        original.art_meshes.iter().map(|m| (active.resolve(&m.id), m)).collect();
+    let ids: HashSet<_> = model.art_meshes.iter().map(|m| m.id.as_str()).collect();
     if meshes.len() != original.art_meshes.len()
         || ids.len() != model.art_meshes.len()
         || meshes.keys().any(|id| !ids.contains(id))
@@ -127,11 +167,11 @@ fn reference_meshes<'a>(
         .enumerate()
         .map(|(i, m)| {
             meshes
-                .get(&m.id)
+                .get(m.id.as_str())
                 .copied()
                 .or_else(|| {
                     let other = ayatsuri_core::visibility::mask_source(model, i)?;
-                    meshes.get(&model.art_meshes.get(other)?.id).copied()
+                    meshes.get(model.art_meshes.get(other)?.id.as_str()).copied()
                 })
                 .ok_or_else(|| format!("Missing mesh {}", m.id))
         })
@@ -176,21 +216,20 @@ impl Reference {
             return Err("Select a reference .model3.json file".into());
         }
         let path = path.canonicalize().map_err(|e| e.to_string())?;
-        let root = path.parent().ok_or("Missing reference directory")?;
-        let output = dir.canonicalize().map_err(|e| e.to_string())?;
-        if output.starts_with(root)
-            || output.read_dir().map_err(|e| e.to_string())?.next().is_some()
-        {
-            return Err("Choose an empty output directory outside the reference model.".into());
-        }
+        let root = super::validation::reference_root(&path, dir)?;
         let manifest_bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         let manifest = parse(&manifest_bytes)?;
         let refs =
             manifest.get("FileReferences").ok_or("No FileReferences in the reference model")?;
         let raw = read_file(root, text(refs, "Moc")?, ".moc3")?;
-        let mut original = ayatsuri_import::from_moc3(&raw).map_err(|e| e.to_string())?;
+        let original = ayatsuri_import::from_moc3(&raw).map_err(|e| e.to_string())?;
         let ids = migration.reference_ids.as_ref().unwrap_or(session.mesh_id_changes());
-        align_ids(model, &mut original, ids)?;
+        let active = bundle_ids(
+            model,
+            &original,
+            migration.reference_ids.as_ref(),
+            session.mesh_id_changes(),
+        )?;
         let c = original.canvas;
         let m = model.canvas;
         if [m.width, m.height, m.origin_x, m.origin_y, m.pixels_per_unit]
@@ -198,7 +237,7 @@ impl Reference {
         {
             return Err("The reference and project have different canvas settings.".into());
         }
-        let matches = reference_meshes(model, &original)?;
+        let matches = reference_meshes(model, &original, &active)?;
         let mut slots = HashMap::new();
         for (mesh, other) in model.art_meshes.iter_mut().zip(matches) {
             if mesh.indices != other.indices
@@ -222,6 +261,7 @@ impl Reference {
             mesh.uvs.clone_from(&other.uvs);
         }
         let mut refdata = Self {
+            positions: PositionReference { model: original, ids: active },
             manifest: (manifest.clone(), manifest_bytes),
             textures: Vec::new(),
             expressions: Vec::new(),
@@ -273,7 +313,7 @@ impl Reference {
                     .ok_or("Missing expression parameters")?
                 {
                     let id = text(row, "Id")?;
-                    if original.parameters.iter().any(|p| p.id == id)
+                    if refdata.positions.model.parameters.iter().any(|p| p.id == id)
                         && !model.parameters.iter().any(|p| p.id == id)
                     {
                         return Err(format!("Expression {name} depends on removed parameter {id}"));
@@ -456,18 +496,23 @@ mod tests {
         ])
         .unwrap();
         ids.apply(&mut current).unwrap();
-        let mut old = base;
-        align_ids(&current, &mut old, &ids).unwrap();
-        let meshes = reference_meshes(&current, &old).unwrap();
-        assert_eq!(meshes[0].id, "Light");
-        assert_eq!(meshes[1].id, "Light");
-        let mut already_changed = current.clone();
-        align_ids(&current, &mut already_changed, &ids).unwrap();
-        assert!(reference_meshes(&current, &already_changed).is_ok());
+        let old = base;
+        let active = bundle_ids(&current, &old, Some(&ids), &Default::default()).unwrap();
+        assert_eq!(active.len(), 1);
+        let meshes = reference_meshes(&current, &old, &active).unwrap();
+        assert_eq!(active.resolve(&meshes[0].id), "Light");
+        assert_eq!(active.resolve(&meshes[1].id), "Light");
+        assert!(std::ptr::eq(meshes[0], meshes[1]));
+        let already_changed = current.clone();
+        let applied = bundle_ids(&current, &already_changed, None, &ids).unwrap();
+        assert!(applied.is_empty());
+        assert!(reference_meshes(&current, &already_changed, &applied).is_ok());
+        let stale = MeshIdMap::new([("Typo".into(), "Light".into())]).unwrap();
+        assert!(bundle_ids(&current, &already_changed, Some(&stale), &ids).is_err());
         let bogus = MeshIdMap::new([("Missing".into(), "Nonexistent".into())]).unwrap();
-        assert!(align_ids(&current, &mut old, &bogus).is_err());
+        assert!(active_ids(&current, &old, &bogus).is_err());
         current.art_meshes[0].positions[0] += 0.1;
-        assert!(reference_meshes(&current, &old).is_err());
+        assert!(reference_meshes(&current, &old, &active).is_err());
     }
 
     #[test]
