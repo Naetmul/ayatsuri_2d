@@ -5731,6 +5731,94 @@ mod mesh_delete_tests {
     }
 
     #[test]
+    fn existing_visibility_can_add_shadows_once_and_undo_just_the_shadows() {
+        use ayatsuri_core::visibility::mask_source;
+        let mut ed = editor();
+        let s = ed.session.as_mut().unwrap();
+        s.mesh_shown.fill(true);
+        s.edit(|m| {
+            ayatsuri_core::edit::create_parameter(m, "Fade".into(), 0., 0., 1.).unwrap();
+            m.art_meshes[0].masks = vec![1, 2];
+            m.art_meshes[0].flags = ayatsuri_format::model::flags::BLEND_MULTIPLICATIVE;
+            true
+        });
+        ed.selected = Some(Sel::Mesh(2));
+        ed.open_visibility(0);
+        let mut keys = ed.pmenu.visibility.take().unwrap();
+        keys.options.collapse_from = Some(0.8);
+        assert!(ed.apply_visibility(&keys));
+        let s = ed.session.as_ref().unwrap();
+        let depth = s.undo_depth();
+        let original = serde_json::to_vec(s.puppet.model()).unwrap();
+        ed.open_visibility(0);
+        let mut shadows = ed.pmenu.visibility.take().unwrap();
+        shadows.reuse = true;
+        ed.mesh_locked.insert(0);
+        assert!(!ed.apply_visibility(&shadows));
+        ed.mesh_locked.remove(&0);
+        assert!(ed.apply_visibility(&shadows));
+        let s = ed.session.as_ref().unwrap();
+        assert_eq!(s.undo_depth(), depth + 1);
+        assert_eq!(mask_source(s.puppet.model(), 0), Some(1));
+        assert_eq!(s.puppet.model().art_meshes[1].opacities, [1., 0., 0.]);
+        assert_eq!(ed.selected, Some(Sel::Mesh(3)));
+        ed.open_visibility(0);
+        let mut repeated = ed.pmenu.visibility.take().unwrap();
+        repeated.reuse = true;
+        assert!(!ed.apply_visibility(&repeated));
+        ed.undo_any();
+        assert_eq!(ed.selected, Some(Sel::Mesh(2)));
+        assert_eq!(
+            serde_json::to_vec(ed.session.as_ref().unwrap().puppet.model()).unwrap(),
+            original
+        );
+        ed.redo_any();
+        assert_eq!(ed.selected, Some(Sel::Mesh(3)));
+    }
+
+    #[test]
+    fn shadow_selection_needs_confirmation_and_checks_every_lock_and_id() {
+        use ayatsuri_core::{edit, visibility};
+        let mut ed = editor();
+        let s = ed.session.as_mut().unwrap();
+        s.mesh_shown.fill(true);
+        s.edit(|m| {
+            edit::create_parameter(m, "Fade".into(), 0., 0., 1.).unwrap();
+            m.art_meshes[0].flags = ayatsuri_format::model::flags::BLEND_MULTIPLICATIVE;
+            m.art_meshes[0].masks = vec![1, 2];
+            visibility::bind(
+                m,
+                &[edit::Target::ArtMesh(1), edit::Target::ArtMesh(2)],
+                0,
+                visibility::Options::default(),
+            )
+            .unwrap();
+            true
+        });
+        ed.selected = Some(Sel::Mesh(1));
+        ed.open_visibility(0);
+        let mut dialog = ed.pmenu.visibility.take().unwrap();
+        dialog.reuse = true;
+        let depth = ed.session.as_ref().unwrap().undo_depth();
+        assert!(!ed.apply_visibility(&dialog));
+        dialog.included = dialog.related(ed.session.as_ref().unwrap()).unwrap();
+        assert_eq!(dialog.included, [(edit::Target::ArtMesh(2), "ArtMesh2".into())]);
+        ed.mesh_locked.insert(2);
+        assert!(!ed.apply_visibility(&dialog));
+        ed.mesh_locked.clear();
+        dialog.included[0].1 = "old".into();
+        assert!(!ed.apply_visibility(&dialog));
+        dialog.included = dialog.related(ed.session.as_ref().unwrap()).unwrap();
+        assert!(ed.apply_visibility(&dialog));
+        let s = ed.session.as_ref().unwrap();
+        assert_eq!(s.undo_depth(), depth + 1);
+        assert_eq!(s.puppet.model().art_meshes.len(), 3);
+        assert_eq!(s.puppet.model().art_meshes[0].opacities, [1., 0.]);
+        ed.undo_any();
+        assert_eq!(ed.session.as_ref().unwrap().puppet.model().art_meshes[0].opacities, [1.]);
+    }
+
+    #[test]
     fn clip_by_on_a_pick_clips_every_mesh_in_it() {
         let mut ed = editor();
         ed.multi_sel = vec![0, 1];

@@ -4,7 +4,7 @@ use super::{EditorUi, Session, mesh_pickable};
 use crate::i18n::{tr, trf};
 use ayatsuri_core::{
     edit::Target,
-    visibility::{self, Changes, Error, Options},
+    visibility::{self, Changes, Error, Operation, Options},
 };
 use egui::Ui;
 
@@ -14,6 +14,33 @@ pub(super) struct VisibilityDialog {
     targets: Vec<Target>,
     names: Vec<String>,
     pub(super) options: Options,
+    pub(super) fade_multiply: bool,
+    pub(super) reuse: bool,
+    pub(super) included: Vec<(Target, String)>,
+}
+
+impl VisibilityDialog {
+    fn selection(&self) -> Vec<Target> {
+        let mut selected = self.targets.clone();
+        if self.reuse {
+            selected.extend(self.included.iter().map(|&(t, _)| t));
+        }
+        selected
+    }
+
+    pub(super) fn related(&self, s: &Session) -> Result<Vec<(Target, String)>, Error> {
+        let other = visibility::related_masks(s.puppet.model(), &self.targets, self.parameter)?;
+        let names = target_names(s, &other);
+        Ok(other.into_iter().zip(names).collect())
+    }
+
+    fn operation(&self) -> Operation {
+        if self.reuse {
+            Operation::AddMultiply
+        } else {
+            Operation::Create { options: self.options, fade_multiply: self.fade_multiply }
+        }
+    }
 }
 
 fn problem(error: Error) -> &'static str {
@@ -23,7 +50,7 @@ fn problem(error: Error) -> &'static str {
             tr("Choose a non-repeating parameter with a range and no blend shapes.")
         }
         Error::Bound => {
-            tr("This parameter already has keys on a target. Choose an unused parameter.")
+            tr("Use existing visibility keys for shadows or choose an unused parameter.")
         }
         Error::Unsupported => {
             tr("Choose a warp or mesh for mask collapse. Rotations support opacity only.")
@@ -77,6 +104,9 @@ impl EditorUi {
             names: target_names(s, &targets),
             targets,
             options: Options::default(),
+            fade_multiply: false,
+            reuse: false,
+            included: Vec::new(),
         });
     }
 
@@ -93,18 +123,26 @@ impl EditorUi {
         if dialog.targets.iter().any(|t| matches!(t, Target::Part(_))) {
             return Err(problem(Error::Empty));
         }
-        let changes = visibility::preview(model, &dialog.targets, dialog.parameter, dialog.options)
+        if dialog.reuse
+            && !dialog.included.is_empty()
+            && dialog.related(s).map_err(problem)? != dialog.included
+        {
+            return Err(stale);
+        }
+        let selection = dialog.selection();
+        let changes = visibility::preview(model, &selection, dialog.parameter, dialog.operation())
             .map_err(problem)?;
         let unavailable = |i| self.mesh_locked.contains(&i) || !mesh_pickable(s, i);
-        if dialog.targets.iter().any(|t| match *t {
+        let locked_parent =
+            |i| self.def_locked.contains(&i) || s.deformer_shown.get(i) == Some(&false);
+        if selection.iter().any(|t| match *t {
             Target::ArtMesh(i) => unavailable(i),
-            Target::Deformer(i) => {
-                self.def_locked.contains(&i) || s.deformer_shown.get(i) == Some(&false)
-            }
+            Target::Deformer(i) => locked_parent(i),
             Target::Part(_) => true,
         }) || changes.effects.iter().copied().any(unavailable)
+            || changes.reused_parents.iter().copied().any(locked_parent)
         {
-            return Err(tr("Show and unlock the targets and affected lights before applying."));
+            return Err(tr("Show and unlock the targets and their effects before applying."));
         }
         Ok(changes)
     }
@@ -120,7 +158,7 @@ impl EditorUi {
             .map(|&i| format!("{} ({})", s.mesh_name(i), tr("Mask fade")))
             .collect();
         if !s.edit(|m| {
-            visibility::bind(m, &dialog.targets, dialog.parameter, dialog.options).is_ok()
+            visibility::bind(m, &dialog.selection(), dialog.parameter, dialog.operation()).is_ok()
         }) {
             return false;
         }
@@ -158,59 +196,111 @@ impl EditorUi {
             egui::ScrollArea::vertical().max_height(64.0).show(ui, |ui| {
                 ui.label(dialog.names.join(", "));
             });
-            ui.weak(tr(
-                "The visible end keeps each key's opacity. The hidden end sets it to zero.",
-            ));
-            ui.separator();
-            let opt = &mut dialog.options;
-            let was = opt.show_at_max;
-            ui.horizontal(|ui| {
-                ui.label(tr("Hide at"));
-                ui.radio_value(&mut opt.show_at_max, false, trf("Maximum ({v})", &[("v", &max)]));
-                ui.radio_value(&mut opt.show_at_max, true, trf("Minimum ({v})", &[("v", &min)]));
-            });
-            let mut collapse = opt.collapse_from.is_some();
-            ui.checkbox(&mut collapse, tr("Collapse mask geometry at the hidden end"));
-            if collapse && min.is_finite() && max.is_finite() && min < max {
-                let span = max - min;
-                if was != opt.show_at_max
-                    && let Some(value) = &mut opt.collapse_from
-                {
-                    *value = min + (max - *value);
+            ui.checkbox(&mut dialog.reuse, tr("Add multiply shadows to existing visibility keys"));
+            if dialog.reuse {
+                if let Some(s) = self.session.as_ref() {
+                    match dialog.related(s) {
+                        Ok(extra) if !extra.is_empty() => {
+                            let mut confirmed = dialog.included == extra;
+                            let names: Vec<_> = extra.iter().map(|(_, n)| n.as_str()).collect();
+                            ui.label(names.join(", "));
+                            ui.checkbox(
+                                &mut confirmed,
+                                tr("Include the listed masks in this operation"),
+                            );
+                            dialog.included = if confirmed { extra } else { Vec::new() };
+                        }
+                        _ => dialog.included.clear(),
+                    }
                 }
-                let key = opt.collapse_from.get_or_insert(if opt.show_at_max {
-                    min + span * 0.01
-                } else {
-                    max - span * 0.01
-                });
+            } else {
+                dialog.included.clear();
+                ui.weak(tr(
+                    "The visible end keeps each key's opacity. The hidden end sets it to zero.",
+                ));
+                ui.separator();
+                let opt = &mut dialog.options;
+                let was = opt.show_at_max;
                 ui.horizontal(|ui| {
-                    ui.label(tr("Last full-size key"));
-                    ui.add(
-                        egui::DragValue::new(key)
-                            .range(min..=max)
-                            .speed(span / 1000.)
-                            .max_decimals(7),
+                    ui.label(tr("Hide at"));
+                    ui.radio_value(
+                        &mut opt.show_at_max,
+                        false,
+                        trf("Maximum ({v})", &[("v", &max)]),
+                    );
+                    ui.radio_value(
+                        &mut opt.show_at_max,
+                        true,
+                        trf("Minimum ({v})", &[("v", &min)]),
                     );
                 });
-                ui.weak(tr(
-                    "Only the interval between this key and the hidden end shrinks the shape.",
-                ));
-            } else {
-                opt.collapse_from = None
+                let mut collapse = opt.collapse_from.is_some();
+                ui.checkbox(&mut collapse, tr("Collapse mask geometry at the hidden end"));
+                if collapse && min.is_finite() && max.is_finite() && min < max {
+                    let span = max - min;
+                    if was != opt.show_at_max
+                        && let Some(value) = &mut opt.collapse_from
+                    {
+                        *value = min + (max - *value);
+                    }
+                    let key = opt.collapse_from.get_or_insert(if opt.show_at_max {
+                        min + span * 0.01
+                    } else {
+                        max - span * 0.01
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Last full-size key"));
+                        ui.add(
+                            egui::DragValue::new(key)
+                                .range(min..=max)
+                                .speed(span / 1000.)
+                                .max_decimals(7),
+                        );
+                    });
+                    ui.weak(tr(
+                        "Only the interval between this key and the hidden end shrinks the shape.",
+                    ));
+                } else {
+                    opt.collapse_from = None
+                }
+                ui.checkbox(
+                    &mut opt.fade_additive,
+                    tr("Crossfade additive lights using these masks"),
+                );
+                ui.checkbox(
+                    &mut dialog.fade_multiply,
+                    tr("Crossfade multiply shadows using these masks"),
+                );
             }
-            ui.checkbox(&mut opt.fade_additive, tr("Crossfade additive lights using these masks"));
-            ui.weak(tr("A shared light gets a second layer for the masks that stay visible."));
+            ui.weak(tr("A shared effect gets a second layer for the masks that stay visible."));
             ui.separator();
             let preview = self.visibility_preview(&dialog);
             match &preview {
                 Ok(c) => {
+                    if let Some(v) = c.collapse_from
+                        && (dialog.reuse || dialog.fade_multiply)
+                    {
+                        if dialog.reuse {
+                            ui.label(format!("{}  {v}", tr("Last full-size key")));
+                        }
+                        ui.weak(tr(
+                            "Shadows switch to the remaining masks before the shape shrinks.",
+                        ));
+                    }
+                    if !c.reused_parents.is_empty() {
+                        ui.weak(trf(
+                            "Reusing existing opacity deformers: {n}",
+                            &[("n", &c.reused_parents.len())],
+                        ));
+                    }
                     if c.opacity_parents > 0 {
                         ui.weak(trf(
                             "Extra opacity deformers for blend shapes: {n}",
                             &[("n", &c.opacity_parents)],
                         ));
                     }
-                    if let Some(v) = c.collapse_from
+                    if !dialog.reuse
+                        && let Some(v) = c.collapse_from
                         && c.collapse_from != dialog.options.collapse_from
                     {
                         ui.colored_label(
@@ -222,7 +312,7 @@ impl EditorUi {
                         );
                     }
                     ui.label(trf(
-                        "{m} meshes · {e} lights · {n} new layers",
+                        "{m} meshes · {e} effects · {n} new layers",
                         &[("m", &c.meshes), ("e", &c.effects.len()), ("n", &c.split.len())],
                     ));
                 }
